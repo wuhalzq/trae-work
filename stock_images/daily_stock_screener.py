@@ -2059,6 +2059,527 @@ def run_nzi_filter(date_str, max_count=20):
 
     return result
 
+# ========== 近5日风格赚钱效应（第五张图，新增，不改动原有四类逻辑）==========
+# 做法：按选股日回放。对最近5个选股日，只用当天及以前的数据还原4类名单，再统计名单之后的收益。
+
+STYLE_NAMES = ["连板股", "断板股", "回调股", "N字反包"]
+STYLE_MIN_SAMPLES = 10      # 某类合计有效样本少于该数时标注“样本不足”，不参与排名
+
+_SE_POOL_CACHE = {}         # {日期: {code: {"name", "lbc", "hybk"}}}
+
+
+def _se_iso(date_str):
+    """20261208 -> 2026-12-08"""
+    return f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}"
+
+
+def _se_mean(values):
+    return sum(values) / len(values) if values else None
+
+
+def _se_fetch_pool(date_str):
+    """
+    直接请求某日的涨停池（不含ST股）。
+    该接口偶尔只返回一部分股票（返回数量少于接口给出的总数），所以校验数量：不全时重试，取最全的一次。
+    """
+    best, total = [], None
+    url = "https://push2ex.eastmoney.com/getTopicZTPool"
+    for attempt in range(4):
+        params = {
+            "ut": "7eea3edcaed734bea9cbfc24409ed989",
+            "dpt": "wz.ztzt",
+            "Pageindex": "0",
+            "Pagesize": "500",
+            "sort": "fbt:asc",
+            "date": date_str,
+            "_": str(int(time.time() * 1000)),
+        }
+        try:
+            payload = (requests.get(url, params=params, headers=HEADERS, timeout=15).json() or {}).get("data") or {}
+        except Exception:
+            payload = {}
+        pool = payload.get("pool") or []
+        total = payload.get("tc", total)
+        if len(pool) > len(best):
+            best = pool
+        if not pool or (payload.get("tc") is not None and len(pool) >= payload["tc"]):
+            break          # 没有数据（非交易日或超出可查范围），或者已经取全
+        time.sleep(0.5)
+    if best and total and len(best) < total:
+        print(f"[风格赚钱效应] {date_str} 涨停池只取到 {len(best)}/{total} 只")
+
+    result = []
+    for item in best:
+        name = item.get("n", "")
+        if "ST" in name:
+            continue
+        lbc = item.get("lbc", 0)
+        if isinstance(lbc, str):
+            lbc = int(lbc) if lbc.isdigit() else 0
+        result.append({"code": item.get("c", ""), "name": name, "lbc": lbc, "hybk": item.get("hybk", "")})
+    return result
+
+
+def _se_pool(date_str):
+    """按日期取涨停池并缓存（ST股已过滤）；非交易日或取数失败返回空"""
+    if date_str not in _SE_POOL_CACHE:
+        _SE_POOL_CACHE[date_str] = {s["code"]: s for s in _se_fetch_pool(date_str)}
+    return _SE_POOL_CACHE[date_str]
+
+
+def _se_trading_days_before(date_str, n):
+    """
+    回溯 date_str 之前最近 n 个交易日（涨停池非空即视为交易日），返回旧到新的日期列表。
+    涨停池接口只保留最近约15个交易日，所以回溯天数设上限，避免取不到历史时无限回溯。
+    """
+    d = datetime.strptime(date_str, "%Y%m%d")
+    days = []
+    walked = 0
+    while len(days) < n:
+        d -= timedelta(days=1)
+        walked += 1
+        if walked > n * 3 + 30:
+            raise RuntimeError(f"回溯{n}个交易日失败，已回退{walked}个自然日")
+        if d.weekday() >= 5:
+            continue
+        key = d.strftime("%Y%m%d")
+        if _se_pool(key):
+            days.append(key)
+    days.reverse()
+    return days
+
+
+def _se_effective_date(date_str):
+    """
+    K线数据更新到哪一天，就以哪一天为准备盘日。
+    收盘后不久运行时，当日K线可能还没更新到接口，此时回退到最近一个有K线的日期。
+    """
+    latest = ""
+    for code in ("000001", "600519"):
+        klines = get_stock_kline(code, days=5)
+        if klines and klines[-1]["date"] > latest:
+            latest = klines[-1]["date"].replace("-", "")
+    return min(date_str, latest) if latest else date_str
+
+
+def _se_near_high(klines, high_days=60):
+    """与 check_near_high 同口径：近20日最高价 >= 近 high_days 日最高价的90%"""
+    if len(klines) < 2:
+        return False
+    max_high_base = max(k["high"] for k in klines[-high_days:])
+    if max_high_base <= 0:
+        return False
+    return max(k["high"] for k in klines[-20:]) >= max_high_base * 0.9
+
+
+def _se_volume_expand(klines):
+    """与 check_volume_expand 同口径：最后一日成交量 >= 前5日均量的1.2倍（数据不足时默认通过）"""
+    if len(klines) < 6:
+        return True
+    avg_volume = sum(k["volume"] for k in klines[-6:-1]) / 5
+    if avg_volume <= 0:
+        return True
+    return klines[-1]["volume"] >= avg_volume * 1.2
+
+
+def _se_nzi_ok(klines, hybk):
+    """
+    与 run_nzi_filter 的入选条件同口径（K线截止到选股日）。
+    人气排名过滤无法回溯，这里不做；评分只影响排序，不影响入选。
+    """
+    klines = klines[-30:]
+    if len(klines) < 20:
+        return False
+    closes = [k["close"] for k in klines]
+    vols = [k["volume"] for k in klines]
+    lows = [k["low"] for k in klines]
+
+    zt_idx = -1
+    for i in range(len(klines) - 1, 0, -1):
+        if closes[i - 1] > 0 and (closes[i] - closes[i - 1]) / closes[i - 1] * 100 >= 9.8:
+            zt_idx = i
+            break
+    if zt_idx == -1 or len(klines) - 1 - zt_idx < 2:      # 没有涨停过，或断板不足2天
+        return False
+
+    ma5 = sum(closes[-5:]) / 5
+    ma10 = sum(closes[-10:]) / 10
+    ma20 = sum(closes[-20:]) / 20
+    if not (ma5 > ma10 > ma20):                            # 上升趋势
+        return False
+    if abs((closes[-1] - ma5) / ma5 * 100) > 5:             # 缩量企稳MA5
+        return False
+    if lows[-1] < ma10 * 0.98:                             # 不破MA10
+        return False
+    if vols[zt_idx] > 0 and (sum(vols[-3:]) / 3) / vols[zt_idx] > 1.3:
+        return False
+    if min((closes[i] - closes[zt_idx]) / closes[zt_idx] * 100 for i in range(zt_idx + 1, len(klines))) < -12:
+        return False
+    if closes[-2] > 0 and (closes[-1] - closes[-2]) / closes[-2] * 100 < -5:
+        return False
+    return any(keyword in hybk for keywords in HOT_SECTORS_NZI.values() for keyword in keywords)
+
+
+def _se_candidates(T, trading_days):
+    """按选股日T整理4类的候选股票（只用涨停池和代码规则，不需要K线）"""
+    i = trading_days.index(T)
+    zt_T = _se_pool(T)
+    zt_T1 = _se_pool(trading_days[i - 1])
+    main = lambda codes: {c for c in codes if is_main_board(c)}
+
+    # 连板股：T日涨停（不要求连板，首板也在内）
+    lianban = main(zt_T)
+    # 断板股：T-1日涨停、T日未涨停
+    duanban = main(zt_T1) - set(zt_T)
+    # 回调股候选：T之前25个自然日内有过涨停（同 get_recent_zt_candidates 的回溯范围）
+    t0 = datetime.strptime(T, "%Y%m%d")
+    recent = set()
+    for offset in range(1, 26):
+        recent.update(_se_pool((t0 - timedelta(days=offset)).strftime("%Y%m%d")))
+    huiluo = main(recent) - set(zt_T) - set(zt_T1)
+    # N字反包候选：近4个交易日有涨停、T日未涨停
+    nzi = set()
+    for d in trading_days[i - 4:i]:
+        nzi.update(_se_pool(d))
+    nzi = main(nzi) - set(zt_T)
+
+    return {"连板股": lianban, "断板股": duanban, "回调股": huiluo, "N字反包": nzi}
+
+
+def _se_select(T, trading_days, klines_map):
+    """用截止到T日的K线，从候选中还原4类名单"""
+    cand = _se_candidates(T, trading_days)
+    i = trading_days.index(T)
+    limit = _se_iso(T)
+
+    def bars(code):
+        return [k for k in klines_map.get(code, []) if k["date"] <= limit]
+
+    def hybk_of(code):
+        for d in reversed(trading_days[i - 4:i]):
+            if code in _se_pool(d):
+                return _se_pool(d)[code].get("hybk", "")
+        return ""
+
+    selected = {}
+    for name, codes in cand.items():
+        picked = []
+        for code in sorted(codes):
+            klines = bars(code)
+            try:
+                if name == "连板股":
+                    ok = _se_near_high(klines, high_days=40)
+                elif name == "断板股":
+                    ok = _se_near_high(klines)
+                elif name == "回调股":
+                    ok = (len(klines) >= 2 and klines[-1]["date"] == limit
+                          and 0 < klines[-1]["change_pct"] <= 8.0
+                          and _se_near_high(klines) and _se_volume_expand(klines))
+                else:
+                    ok = _se_nzi_ok(klines, hybk_of(code))
+            except (ZeroDivisionError, ValueError, IndexError):
+                ok = False
+            if ok:
+                picked.append(code)
+        selected[name] = picked
+    return selected
+
+
+def _se_returns(code, T, T1, T2, klines_map):
+    """
+    计算单只股票的两个口径，返回 (次日涨幅, 实盘收益)；无法计算时返回 None。
+    实盘收益为 None 表示次一交易日开盘即涨停、买不进。
+    """
+    by_date = {k["date"]: k for k in klines_map.get(code, [])}
+    a, b, c = by_date.get(_se_iso(T)), by_date.get(_se_iso(T1)), by_date.get(_se_iso(T2))
+    if not (a and b and c) or a["close"] <= 0 or b["open"] <= 0:
+        return None                        # 任一日停牌
+    if abs(b["close"] / a["close"] - 1) > 0.11 or abs(c["close"] / b["close"] - 1) > 0.11:
+        return None                        # 主板单日涨跌停为10%，超出说明数据失真（如除权）
+    next_day = (b["close"] / a["close"] - 1) * 100
+    if b["open"] >= a["close"] * 1.098:    # 次一交易日开盘即涨停
+        return next_day, None
+    return next_day, (c["close"] / b["open"] - 1) * 100
+
+
+def _se_verdict(rows, days):
+    """根据汇总结果生成结论文字（只描述结果，不给操作建议）"""
+    rankable = [r for r in rows if not r["insufficient"] and r["real_mean"] is not None]
+    if not rankable:
+        return ["有效样本不足，暂无法判断哪一类的赚钱效应更强。"]
+
+    best, worst = rankable[0], rankable[-1]
+    lines = [f"实盘收益最高：{best['name']}（{best['real_mean']:+.2f}%，胜率{best['win']:.0f}%）"]
+    if worst is not best:
+        lines.append(f"实盘收益最低：{worst['name']}（{worst['real_mean']:+.2f}%，胜率{worst['win']:.0f}%）")
+
+    winners = [r["name"] for r in rankable if r["real_mean"] > 0]
+    losers = len(rankable) - len(winners)
+    if not winners:
+        lines.append(f"近{days}日按名单买入整体亏钱。")
+    elif not losers:
+        lines.append(f"近{days}日各类实盘收益都为正，风格差异不大。")
+    elif len(winners) == 1:
+        lines.append(f"近{days}日只有{winners[0]}按名单买入是赚钱的，其余{losers}类都亏钱。")
+    else:
+        lines.append(f"近{days}日按名单买入赚钱的是{'、'.join(winners)}，其余{losers}类亏钱。")
+
+    top_next = max(rankable, key=lambda r: r["next_mean"])
+    if top_next is not best:
+        pos = rankable.index(top_next) + 1
+        lines.append(f"{top_next['name']}次日涨幅最高（{top_next['next_mean']:+.2f}%），实盘收益排第{pos}位，")
+        if top_next["unbuyable"]:
+            lines.append(f"其中{top_next['unbuyable']}只开盘即涨停、买不进。")
+        else:
+            lines.append("差异来自开盘跳空。")
+    return lines
+
+
+def analyze_style_effect(date_str, days=5):
+    """
+    回放最近 days 个选股日，统计4类名单之后的收益。
+    选股日取复盘日之前第 days+1 到第 2 个交易日：这样“次日涨幅”和“实盘收益”用的是同一批样本，
+    收益最晚算到复盘日。数据不足时返回 None。
+    """
+    eff_date = _se_effective_date(date_str)
+    # N字反包要看选股日前4个交易日，断板股要看选股日前一天，所以多回溯几天
+    trading_days = _se_trading_days_before(eff_date, days + 6)
+    trading_days.append(eff_date)
+    # 探测用的几只股票和后面批量取数可能来自不同数据源，更新进度不一定一致。
+    # 所以多准备一个选股日，取完K线后如果复盘日当天的数据普遍还没更新，就退回到前一个交易日。
+    prep_days = trading_days[-(days + 3):-2] if eff_date == date_str else trading_days[-(days + 2):-2]
+
+    candidates = {T: _se_candidates(T, trading_days) for T in prep_days}
+    codes = set()
+    for cand in candidates.values():
+        for group in cand.values():
+            codes.update(group)
+    if not codes:
+        print("[风格赚钱效应] 没有取到候选股票，跳过")
+        return None
+
+    klines_map = {}
+    for code in sorted(codes):
+        klines = get_stock_kline(code, days=70)
+        if klines:
+            klines_map[code] = klines
+    missing = len(codes) - len(klines_map)
+    if missing:
+        print(f"[风格赚钱效应] {missing} 只股票未取到K线")
+
+    if eff_date == date_str and klines_map:
+        updated = sum(1 for k in klines_map.values() if k[-1]["date"] == _se_iso(eff_date))
+        if updated < len(klines_map) * 0.8:
+            print(f"[风格赚钱效应] 只有{updated}/{len(klines_map)}只股票有{eff_date}的K线，结果截至日退回到前一个交易日")
+            trading_days = trading_days[:-1]
+            eff_date = trading_days[-1]
+    pick_days = trading_days[-(days + 2):-2]   # 复盘日之前第 days+1 到第 2 个交易日
+    print(f"[风格赚钱效应] 复盘日 {date_str}，结果截至 {eff_date}，选股日 {pick_days[0]}~{pick_days[-1]}，共取 {len(klines_map)} 只K线")
+
+    stats = {name: {"next_day": [], "real": [], "unbuyable": 0} for name in STYLE_NAMES}
+    daily = []
+    for T in reversed(pick_days):          # 最近的选股日排在上面
+        i = trading_days.index(T)
+        cells = {}
+        for name, picked in _se_select(T, trading_days, klines_map).items():
+            next_vals, real_vals = [], []
+            for code in picked:
+                r = _se_returns(code, T, trading_days[i + 1], trading_days[i + 2], klines_map)
+                if r is None:
+                    continue
+                next_vals.append(r[0])
+                if r[1] is None:
+                    stats[name]["unbuyable"] += 1
+                else:
+                    real_vals.append(r[1])
+            stats[name]["next_day"].extend(next_vals)
+            stats[name]["real"].extend(real_vals)
+            cells[name] = {"real": _se_mean(real_vals), "n": len(real_vals)}
+        daily.append({"date": T, "cells": cells})
+
+    rows = []
+    for name in STYLE_NAMES:
+        nd, real = stats[name]["next_day"], stats[name]["real"]
+        rows.append({
+            "name": name,
+            "n": len(nd),
+            "next_mean": _se_mean(nd),
+            "real_mean": _se_mean(real),
+            "win": (sum(1 for r in real if r > 0) / len(real) * 100) if real else None,
+            "big_gain": (sum(1 for r in real if r >= 5) / len(real) * 100) if real else None,
+            "big_loss": (sum(1 for r in real if r <= -5) / len(real) * 100) if real else None,
+            "unbuyable": stats[name]["unbuyable"],
+            "insufficient": len(nd) < STYLE_MIN_SAMPLES,
+        })
+    rankable = [r for r in rows if not r["insufficient"] and r["real_mean"] is not None]
+    rankable.sort(key=lambda r: -r["real_mean"])
+    rows = rankable + [r for r in rows if r not in rankable]
+    if not any(r["n"] for r in rows):
+        print("[风格赚钱效应] 没有有效样本，跳过")
+        return None
+
+    for r in rows:
+        next_text = "-" if r["next_mean"] is None else f"{r['next_mean']:+.2f}%"
+        real_text = "-" if r["real_mean"] is None else f"{r['real_mean']:+.2f}%"
+        print(f"  {r['name']}: 样本{r['n']} 次日涨幅{next_text} 实盘收益{real_text}"
+              f"{'（样本不足）' if r['insufficient'] else ''}")
+
+    return {
+        "pick_days": pick_days,
+        "effective_date": eff_date,
+        "rows": rows,
+        "daily": daily,
+        "verdict": _se_verdict(rows, days),
+        "missing": missing,
+    }
+
+
+def create_style_image(result, filename, date_str):
+    """生成“近5日风格赚钱效应”图片（宽800，高度随内容变化）"""
+    width = 800
+    left, right = 40, 762
+
+    try:
+        title_font = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 44)
+        section_font = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 30)
+        header_font = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 24)
+        cell_font = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 26)
+        small_font = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 20)
+        note_font = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 18)
+    except Exception:
+        title_font = section_font = header_font = cell_font = small_font = note_font = ImageFont.load_default()
+
+    bg, panel, head = "#1a1a2e", "#16213e", "#0f3460"
+    title_color, text_color, muted = "#e94560", "#eaeaea", "#9aa3b8"
+    up_color, down_color, flat_color, hl_color = "#ff5555", "#22dd88", "#aaaaaa", "#00d9ff"
+
+    rows = result["rows"]
+    daily = result["daily"]
+    row_h, head_h = 50, 44
+
+    def color_of(value):
+        if value is None or value == 0:
+            return flat_color
+        return up_color if value > 0 else down_color
+
+    def pct(value, signed=True):
+        if value is None:
+            return "-"
+        return f"{value:+.2f}%" if signed else f"{value:.0f}%"
+
+    def mmdd(date):
+        return f"{date[4:6]}.{date[6:]}"
+
+    # 先量文字宽度把结论折行，再据此确定图片高度
+    measure = ImageDraw.Draw(Image.new("RGB", (width, 10)))
+
+    def wrap(text, font):
+        lines, cur = [], ""
+        for ch in text:
+            if cur and measure.textlength(cur + ch, font=font) > right - left:
+                lines.append(cur)
+                cur = ch
+            else:
+                cur += ch
+        if cur:
+            lines.append(cur)
+        return lines
+
+    verdict_lines = []
+    for line in result["verdict"]:
+        verdict_lines.extend(wrap(line, cell_font))
+
+    notes = [
+        "口径：按选股日当天的条件回放名单；未按人气取前20，统计满足条件的全部股票。",
+        "次日涨幅：选股日收盘 → 次一交易日收盘（含买不到的跳空）",
+        "实盘收益：次一交易日开盘买入 → 再次日收盘卖出（A股T+1制度下可实现的收益）",
+        f"已剔除停牌、开盘即涨停（买不进）的样本；同一类不足{STYLE_MIN_SAMPLES}只时标注“样本不足”。",
+        "大肉＝实盘收益不低于+5%；大面＝实盘收益不高于-5%。",
+    ]
+
+    subtitle_y = 104
+    sec1_y = subtitle_y + 46
+    t1_head_y = sec1_y + 46
+    t1_rows_y = t1_head_y + head_h
+    sec2_y = t1_rows_y + row_h * len(rows) + 40
+    t2_head_y = sec2_y + 46
+    t2_rows_y = t2_head_y + head_h
+    sec3_y = t2_rows_y + row_h * len(daily) + 40
+    verdict_y = sec3_y + 50
+    divider_y = verdict_y + 36 * len(verdict_lines) + 10
+    notes_y = divider_y + 26
+    height = notes_y + 28 * len(notes) + 30
+
+    img = Image.new("RGB", (width, height), color=bg)
+    draw = ImageDraw.Draw(img)
+
+    def draw_right(text, font, fill, x, y_):
+        draw.text((x - draw.textlength(text, font=font), y_), text, fill=fill, font=font)
+
+    # 标题
+    draw.rectangle([(0, 0), (width, 90)], fill=panel)
+    title = f"近{len(result['pick_days'])}日风格赚钱效应 - {date_str}"
+    draw.text(((width - draw.textlength(title, font=title_font)) / 2, 20), title, fill=title_color, font=title_font)
+    pick = result["pick_days"]
+    subtitle = f"选股日 {mmdd(pick[0])} - {mmdd(pick[-1])}   结果截至 {mmdd(result['effective_date'])}"
+    draw.text((left, subtitle_y), subtitle, fill=muted, font=small_font)
+
+    # 表一：5日汇总
+    draw.text((left, sec1_y), "5日汇总（按实盘收益从高到低）", fill=title_color, font=section_font)
+    draw.rectangle([(left - 13, t1_head_y), (right + 13, t1_head_y + head_h)], fill=head)
+    draw.text((left, t1_head_y + 9), "风格", fill=text_color, font=header_font)
+    for label, x in (("次日涨幅", 190), ("实盘收益", 318), ("胜率", 446), ("大肉", 524), ("大面", 622)):
+        draw.text((x, t1_head_y + 9), label, fill=text_color, font=header_font)
+    draw_right("样本", header_font, text_color, right, t1_head_y + 9)
+
+    for i, r in enumerate(rows):
+        top = t1_rows_y + row_h * i
+        if i % 2 == 0:
+            draw.rectangle([(left - 13, top), (right + 13, top + row_h - 4)], fill=panel)
+        if i == 0 and not r["insufficient"] and r["real_mean"] is not None:
+            draw.rectangle([(left - 13, top), (left - 8, top + row_h - 4)], fill=hl_color)
+        ty = top + 12
+        name = r["name"] + ("（样本不足）" if r["insufficient"] else "")
+        draw.text((left, ty), name, fill=text_color, font=cell_font)
+        draw.text((190, ty), pct(r["next_mean"]), fill=color_of(r["next_mean"]), font=cell_font)
+        draw.text((318, ty), pct(r["real_mean"]), fill=color_of(r["real_mean"]), font=cell_font)
+        draw.text((446, ty), pct(r["win"], signed=False), fill=text_color, font=cell_font)
+        draw.text((524, ty), pct(r["big_gain"], signed=False), fill=text_color, font=cell_font)
+        draw.text((622, ty), pct(r["big_loss"], signed=False), fill=text_color, font=cell_font)
+        draw_right(str(r["n"]), cell_font, muted, right, ty)
+
+    # 表二：逐日实盘收益
+    draw.text((left, sec2_y), "逐日实盘收益（%）", fill=title_color, font=section_font)
+    draw.rectangle([(left - 13, t2_head_y), (right + 13, t2_head_y + head_h)], fill=head)
+    draw.text((left, t2_head_y + 9), "选股日", fill=text_color, font=header_font)
+    style_cols = [(name, 200 + 140 * k) for k, name in enumerate(STYLE_NAMES)]
+    for name, x in style_cols:
+        draw.text((x, t2_head_y + 9), name, fill=text_color, font=header_font)
+
+    for i, day in enumerate(daily):
+        top = t2_rows_y + row_h * i
+        if i % 2 == 0:
+            draw.rectangle([(left - 13, top), (right + 13, top + row_h - 4)], fill=panel)
+        ty = top + 12
+        draw.text((left, ty), mmdd(day["date"]), fill=text_color, font=cell_font)
+        for name, x in style_cols:
+            cell = day["cells"][name]
+            value = "-" if cell["real"] is None else f"{cell['real']:+.2f}"
+            draw.text((x, ty), value, fill=color_of(cell["real"]), font=cell_font)
+            draw.text((x + 86, ty + 6), f"({cell['n']})", fill=muted, font=note_font)
+
+    # 结论与口径说明
+    draw.text((left, sec3_y), "结论", fill=title_color, font=section_font)
+    for i, line in enumerate(verdict_lines):
+        draw.text((left, verdict_y + 36 * i), line, fill=text_color, font=cell_font)
+    draw.line([(left, divider_y), (right + 13, divider_y)], fill="#333355", width=1)
+    for i, line in enumerate(notes):
+        draw.text((left, notes_y + 28 * i), line, fill=muted, font=note_font)
+
+    img.save(filename, "PNG")
+    print(f"已生成: {filename}")
+    return filename
+
 # ========== 主流程 ==========
 
 def main():
@@ -2146,6 +2667,18 @@ def main():
     send_image(huiluo_img)
     send_image(duanban_img)
     send_image(nzi_img)
+
+    # ===== Step 7: 近5日风格赚钱效应（新增；在4张图推送之后执行，失败不影响上面4张图）=====
+    try:
+        print("\n[Step 7] 近5日风格赚钱效应...")
+        style = analyze_style_effect(date_str, days=5)
+        if style:
+            style_img = create_style_image(style, f"{output_dir}/风格赚钱效应_{date_str}.png", date_display)
+            send_image(style_img)
+            for line in style["verdict"]:
+                print(f"  {line}")
+    except Exception as e:
+        print(f"[风格赚钱效应] 生成失败，已跳过：{e}")
 
     print("\n=== 任务完成 ===")
     finish_time = get_beijing_now().strftime('%H:%M:%S')
