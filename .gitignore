@@ -1,3 +1,7 @@
 .github_config
 *.pdf
 stock_images/*.png
+stock_images/screener_cache_*.json
+stock_images/prefetch_*.json
+__pycache__/
+*.pyc
