@@ -686,8 +686,18 @@ def generate_pdf(data, output_path, report_date_str=None):
         story.append(Spacer(1, 0.1*inch))
 
     # 各情绪周期两模式操作建议速查表（永久参考，始终显示）
-    # 如果JSON提供了mode_speed则用提供的，否则用内置默认值
-    mode_speed = data.get('mode_speed', []) or DEFAULT_MODE_SPEED
+    # 省Token优化：支持仅传入 mode_speed_current（单行"当前"阶段7列数组），自动拼接到内置8行固定表之后；
+    # 若JSON传入了完整 mode_speed 则原样使用，100%兼容旧调用方式且输出PDF完全一致。
+    mode_speed = data.get('mode_speed', [])
+    if not mode_speed:
+        mode_speed_current = data.get('mode_speed_current', [])
+        if mode_speed_current and isinstance(mode_speed_current, list):
+            if isinstance(mode_speed_current[0], list):
+                mode_speed = DEFAULT_MODE_SPEED + mode_speed_current
+            else:
+                mode_speed = DEFAULT_MODE_SPEED + [mode_speed_current]
+        else:
+            mode_speed = DEFAULT_MODE_SPEED
     story.append(Paragraph(normalize_text("11.2 各情绪周期两模式操作建议速查表（永久参考）"), styles['h2']))
     num_cols = len(mode_speed[0]) if mode_speed else 5
     if num_cols >= 7:
@@ -706,7 +716,7 @@ def generate_pdf(data, output_path, report_date_str=None):
     if week_reflection:
         story.append(Paragraph(normalize_text("11.3 本周复盘反思（两模式对照）"), styles['h2']))
         wr_header = [["日期", "周期阶段", "打板接力最优操作", "龙回头最优操作", "是否该操作"]]
-        wr_table = create_table_ex(wr_header + week_reflection, col_widths=[
+        wr_table = create_table_ex(wr_header + strip_header_row(week_reflection, wr_header[0]), col_widths=[
             content_width*0.10, content_width*0.12, content_width*0.28,
             content_width*0.30, content_width*0.20], small_font=True)
         if wr_table:
@@ -718,7 +728,9 @@ def generate_pdf(data, output_path, report_date_str=None):
     return output_path
 
 # ============== 企业微信推送 ==============
-WEBHOOK_KEY = "c62953cf-031b-4d0e-a99f-513593e55771"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.dirname(SCRIPT_DIR) if os.path.basename(SCRIPT_DIR) == "stock_images" else SCRIPT_DIR
+WEBHOOK_KEY = os.environ.get("WECOM_WEBHOOK_KEY", "c62953cf-031b-4d0e-a99f-513593e55771")
 UPLOAD_URL = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key={WEBHOOK_KEY}&type=file"
 SEND_URL = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={WEBHOOK_KEY}"
 
@@ -761,29 +773,63 @@ def push_to_wecom(file_path):
         print(f"❌ 推送异常: {e}")
         return False
 
+def _resolve_output_dir():
+    """兼容 /workspace 与 Antigravity 仓库目录"""
+    env_dir = os.environ.get("REPORT_OUTPUT_DIR")
+    if env_dir:
+        os.makedirs(env_dir, exist_ok=True)
+        return env_dir
+    if os.path.isdir("/workspace") and os.access("/workspace", os.W_OK):
+        return "/workspace"
+    return REPO_DIR
+
 # ============== 主函数 ==============
 def main():
-    if len(sys.argv) < 3:
-        print("用法: python build_report.py <JSON数据> <日期YYYYMMDD>")
+    args = [a for a in sys.argv[1:] if a != "--no-push"]
+    no_push = "--no-push" in sys.argv[1:]
+
+    if len(args) < 2:
+        print("用法: python3 build_report.py <JSON文件路径 | JSON字符串 | -> <日期YYYYMMDD> [--no-push]")
         sys.exit(1)
     
-    json_str = sys.argv[1]
-    date_str = sys.argv[2]
+    json_arg = args[0]
+    date_str = args[1]
     
-    # 解析JSON
+    # 支持传入 JSON 文件路径、stdin ('-') 或原始 JSON 字符串（避免命令行超长转义且更省Token）
     try:
-        data = json.loads(json_str)
-    except json.JSONDecodeError as e:
+        if json_arg == "-":
+            raw_json = sys.stdin.read()
+        elif not json_arg.lstrip().startswith("{") and os.path.isfile(json_arg):
+            with open(json_arg, "r", encoding="utf-8") as f:
+                raw_json = f.read()
+        else:
+            raw_json = json_arg
+        data = json.loads(raw_json)
+    except Exception as e:
         print(f"JSON解析失败: {e}")
         sys.exit(1)
+
+    # 自动归档 report_data_YYYYMMDD.json 到仓库根目录（供后续同周复盘自动提取 cycle_week 与 week_reflection）
+    if os.path.isdir(REPO_DIR) and os.access(REPO_DIR, os.W_OK):
+        archive_json_path = os.path.join(REPO_DIR, f"report_data_{date_str}.json")
+        try:
+            if os.path.abspath(json_arg) != os.path.abspath(archive_json_path):
+                with open(archive_json_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=1)
+        except Exception:
+            pass
     
     # 输出文件路径
-    output_dir = "/workspace"
+    output_dir = _resolve_output_dir()
     output_path = os.path.join(output_dir, f"A股短线复盘_{date_str}.pdf")
     
     # 生成PDF（传入报告日期用于事件日历窗口过滤）
     generate_pdf(data, output_path, date_str)
     
+    if no_push:
+        print("\n[--no-push] 已跳过企业微信推送")
+        return
+
     # 推送
     print("\n开始推送PDF...")
     push_success = push_to_wecom(output_path)
@@ -795,3 +841,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

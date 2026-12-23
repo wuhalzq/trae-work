@@ -15,19 +15,30 @@ A股每日筛选自动化脚本（真实数据版）
   4. 通过企业微信推送结果
 """
 
+import os
 import json
 import base64
 import hashlib
 import re
 import time
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from bs4 import BeautifulSoup
 from PIL import Image, ImageDraw, ImageFont
 
 # ========== 配置 ==========
-WEBHOOK_KEY = "c62953cf-031b-4d0e-a99f-513593e55771"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_DIR = os.path.dirname(SCRIPT_DIR)
+WEBHOOK_KEY = os.environ.get("WECOM_WEBHOOK_KEY", "c62953cf-031b-4d0e-a99f-513593e55771")
 WEBHOOK_URL = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={WEBHOOK_KEY}"
+
+# 复用全局 HTTP Session（TCP/TLS Keep-Alive 连接池，显著降低多请求握手开销）
+HTTP_SESSION = requests.Session()
+
+# 跨模块共享缓存：消除单次运行内对同一日期涨停池和同一股票实时行情的3~4次重复请求
+_ZT_POOL_RAW_CACHE = {}   # {date_str: list[raw_item_dict]}
+_REALTIME_CACHE = {}      # {code: dict(name, price, change_pct, volume, amount, amount_yi, turnover_rate, pe)}
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -290,257 +301,235 @@ def get_renqi_data_with_fallback():
 
 # ========== 数据获取：东方财富涨停板 ==========
 
-def get_zt_pool(date_str):
+def _fetch_zt_pool_raw(date_str, retries=3):
     """
-    从东方财富获取涨停板数据
-    返回: list[dict]，每个dict包含 code, name, change_pct, fund, lbc(连板数), hs
+    统一获取并缓存某日东方财富涨停板原始池数据（自动跳过周末 + 校验 tc 完整性）。
+    所有模块（连板/断板/回调/N字反包/近5日风格回放）共享同一份内存缓存，避免重复请求。
     """
+    if date_str in _ZT_POOL_RAW_CACHE:
+        return _ZT_POOL_RAW_CACHE[date_str]
+
+    try:
+        dt = datetime.strptime(date_str, "%Y%m%d")
+        if dt.weekday() >= 5:
+            _ZT_POOL_RAW_CACHE[date_str] = []
+            return []
+    except ValueError:
+        pass
+
     url = "https://push2ex.eastmoney.com/getTopicZTPool"
-    params = {
-        "ut": "7eea3edcaed734bea9cbfc24409ed989",
-        "dpt": "wz.ztzt",
-        "Pageindex": "0",
-        "Pagesize": "500",
-        "sort": "fbt:asc",
-        "date": date_str,
-        "_": str(int(time.time() * 1000)),
-    }
-    
-    data = None
-    for attempt in range(3):
-        try:
-            params["_"] = str(int(time.time() * 1000))
-            response = requests.get(url, params=params, headers=HEADERS, timeout=15)
-            data = response.json()
-            break
-        except Exception as e:
-            print(f"[涨停板] 第{attempt + 1}次请求失败: {e}")
-            data = None
-            if attempt < 2:
-                time.sleep(3)
-    
-    if data is None:
-        print(f"[涨停板] 日期 {date_str} 连续3次请求失败")
-        return []
-    
-    if not data.get("data") or not data["data"].get("pool"):
-        print(f"[涨停板] 日期 {date_str} 无涨停数据")
-        return []
-    
-    result = []
-    for item in data["data"]["pool"]:
-        code = item.get("c", "")
-        name = item.get("n", "")
-        
-        # 跳过ST股
-        if "ST" in name:
-            continue
-        
-        # 解析连板天数
-        lbc = item.get("lbc", 0)
-        if isinstance(lbc, str):
-            try:
-                lbc = int(lbc)
-            except ValueError:
-                lbc = 0
-        
-        result.append({
-            "code": code,
-            "name": name,
-            "change_pct": item.get("zf", 0),
-            "fund": item.get("fund", 0),  # 封单金额
-            "lbc": lbc,  # 连板天数
-            "hs": item.get("hs", 0),  # 换手率
-        })
-    
-    print(f"[涨停板] 获取到 {len(result)} 只非ST涨停股")
-    return result
+    best, total = [], None
+    had_response = False
 
-# ========== 数据获取：近N日涨停股候选池 ==========
-
-def get_recent_zt_candidates(date_str, days=20):
-    """
-    获取近N个交易日内有过涨停的股票代码集合（用于回调股候选池）
-    通过逐日查询涨停板API获取，跳过无数据的非交易日
-    返回: dict {code: name}
-    """
-    today = datetime.strptime(date_str, "%Y%m%d")
-    all_codes = {}
-    
-    for offset in range(1, days + 10):  # 多回退一些以跳过周末和节假日
-        prev = today - timedelta(days=offset)
-        prev_str = prev.strftime("%Y%m%d")
-        
-        url = "https://push2ex.eastmoney.com/getTopicZTPool"
+    for attempt in range(retries):
         params = {
             "ut": "7eea3edcaed734bea9cbfc24409ed989",
             "dpt": "wz.ztzt",
             "Pageindex": "0",
             "Pagesize": "500",
             "sort": "fbt:asc",
-            "date": prev_str,
+            "date": date_str,
             "_": str(int(time.time() * 1000)),
         }
-        
         try:
-            response = requests.get(url, params=params, headers=HEADERS, timeout=10)
-            data = response.json()
-            if data.get("data") and data["data"].get("pool"):
-                for item in data["data"]["pool"]:
-                    code = item.get("c", "")
-                    name = item.get("n", "")
-                    if "ST" not in name and code:
-                        all_codes[code] = name
-                # 已经获取了足够的天数（按交易日计）
-                if len(all_codes) >= 50:  # 至少累积50只不同的股票
-                    # 检查是否已覆盖足够交易日
-                    pass
-        except Exception:
-            continue
-        
-        # 一旦覆盖了足够天数就停止
-        if offset >= days + 5:
-            break
-    
-    print(f"[近{days}日涨停候选] 共 {len(all_codes)} 只股票")
-    return all_codes
-
-
-# ========== 数据获取：批量实时行情（腾讯API） ==========
-
-def get_batch_realtime(codes):
-    """
-    批量获取股票实时行情（腾讯API）
-    参数: codes - 股票代码列表
-    返回: dict {code: {name, price, change_pct, volume, amount}}
-    """
-    if not codes:
-        return {}
-    
-    tc_list = [_get_tencent_code(c) for c in codes]
-    result = {}
-    
-    # 腾讯API每次最多约50只，分批查询
-    batch_size = 50
-    for i in range(0, len(tc_list), batch_size):
-        batch = tc_list[i:i + batch_size]
-        url = "https://qt.gtimg.cn/q=" + ",".join(batch)
-        
-        try:
-            response = requests.get(url, headers=HEADERS, timeout=10)
-            text = response.text
-            
-            # 解析每行数据
-            for line in text.strip().split("\n"):
-                if not line.strip() or "=" not in line:
-                    continue
-                # 格式: v_sz000536="51~华映科技~000536~..."
-                var_name = line.split("=")[0].strip()
-                value = line.split("=", 1)[1].strip().strip('"').strip(";")
-                parts = value.split("~")
-                if len(parts) >= 32:
-                    code = parts[2]
-                    name = parts[1]
-                    try:
-                        price = float(parts[3])
-                    except ValueError:
-                        price = 0
-                    try:
-                        change_pct = float(parts[32])
-                    except (ValueError, IndexError):
-                        change_pct = 0
-                    try:
-                        volume = float(parts[6])
-                    except (ValueError, IndexError):
-                        volume = 0
-                    try:
-                        amount = float(parts[37]) if len(parts) > 37 else 0
-                    except (ValueError, IndexError):
-                        amount = 0
-                    try:
-                        turnover_rate = float(parts[38]) if len(parts) > 38 else 0  # 换手率
-                    except (ValueError, IndexError):
-                        turnover_rate = 0
-                    
-                    result[code] = {
-                        "name": name,
-                        "price": price,
-                        "change_pct": change_pct,
-                        "volume": volume,
-                        "amount": amount,
-                        "turnover_rate": turnover_rate,
-                    }
+            response = HTTP_SESSION.get(url, params=params, headers=HEADERS, timeout=15)
+            data = response.json() or {}
+            had_response = True
         except Exception as e:
-            print(f"[批量行情] 批次查询失败: {e}")
+            if attempt == retries - 1 and not had_response:
+                print(f"[涨停板] 日期 {date_str} 请求失败: {e}")
+            if attempt < retries - 1:
+                time.sleep(1.5)
             continue
-        
-        time.sleep(0.3)  # 批次间间隔
-    
-    return result
 
-def get_yesterday_zt_pool(date_str):
-    """获取昨日涨停板数据（用于断板筛选）"""
-    # date_str是今天，昨天需要计算
-    today = datetime.strptime(date_str, "%Y%m%d")
-    # 简单回退1天（非交易日可能需要回退更多，这里先回退1天）
-    yesterday = today - timedelta(days=1)
-    yesterday_str = yesterday.strftime("%Y%m%d")
-    
-    url = "https://push2ex.eastmoney.com/getTopicZTPool"
-    params = {
-        "ut": "7eea3edcaed734bea9cbfc24409ed989",
-        "dpt": "wz.ztzt",
-        "Pageindex": "0",
-        "Pagesize": "500",
-        "sort": "fbt:asc",
-        "date": yesterday_str,
-        "_": str(int(time.time() * 1000)),
-    }
-    
-    try:
-        response = requests.get(url, params=params, headers=HEADERS, timeout=15)
-        data = response.json()
-    except Exception as e:
-        print(f"[昨日涨停] 请求失败: {e}")
+        payload = data.get("data") or {}
+        pool = payload.get("pool") or []
+        total = payload.get("tc", total)
+        if len(pool) > len(best):
+            best = pool
+        if not pool or (payload.get("tc") is not None and len(pool) >= payload["tc"]):
+            break
+        time.sleep(0.5)
+
+    if had_response:
+        _ZT_POOL_RAW_CACHE[date_str] = best
+    return best
+
+
+def _parse_lbc(val):
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        try:
+            return int(val)
+        except ValueError:
+            return 0
+    return 0
+
+
+def get_zt_pool(date_str):
+    """
+    从东方财富获取涨停板数据（共享缓存）
+    返回: list[dict]，每个dict包含 code, name, change_pct, fund, lbc(连板数), hs, hybk
+    """
+    pool = _fetch_zt_pool_raw(date_str, retries=3)
+    if not pool:
+        print(f"[涨停板] 日期 {date_str} 无涨停数据")
         return []
-    
-    if not data.get("data") or not data["data"].get("pool"):
-        # 如果昨天没有数据（周末），继续回退
-        for offset in range(2, 7):
-            prev = today - timedelta(days=offset)
-            prev_str = prev.strftime("%Y%m%d")
-            params["date"] = prev_str
-            try:
-                response = requests.get(url, params=params, headers=HEADERS, timeout=15)
-                data = response.json()
-                if data.get("data") and data["data"].get("pool"):
-                    break
-            except Exception:
-                continue
-        else:
-            print(f"[昨日涨停] 未找到近期涨停数据")
-            return []
-    
+
     result = []
-    for item in data["data"]["pool"]:
+    for item in pool:
         code = item.get("c", "")
         name = item.get("n", "")
         if "ST" in name:
             continue
-        lbc = item.get("lbc", 0)
-        if isinstance(lbc, str):
-            try:
-                lbc = int(lbc)
-            except ValueError:
-                lbc = 0
         result.append({
             "code": code,
             "name": name,
-            "lbc": lbc,
+            "change_pct": item.get("zf", 0),
+            "fund": item.get("fund", 0),  # 封单金额
+            "lbc": _parse_lbc(item.get("lbc", 0)),  # 连板天数
+            "hs": item.get("hs", 0),  # 换手率
+            "hybk": item.get("hybk", ""),  # 所属行业板块
         })
-    
+
+    print(f"[涨停板] 获取到 {len(result)} 只非ST涨停股")
+    return result
+
+
+# ========== 数据获取：近N日涨停股候选池 ==========
+
+def get_recent_zt_candidates(date_str, days=20):
+    """
+    获取近N个交易日内有过涨停的股票代码集合（用于回调股候选池）
+    通过共享涨停池缓存查询，自动跳过周末且后续模块可直接复用缓存
+    返回: dict {code: name}
+    """
+    today = datetime.strptime(date_str, "%Y%m%d")
+    all_codes = {}
+
+    for offset in range(1, days + 6):  # 与原逻辑一致（覆盖 offset 1..days+5，周末在_fetch_zt_pool_raw中0开销跳过）
+        prev = today - timedelta(days=offset)
+        prev_str = prev.strftime("%Y%m%d")
+        pool = _fetch_zt_pool_raw(prev_str, retries=2)
+        for item in pool:
+            code = item.get("c", "")
+            name = item.get("n", "")
+            if "ST" not in name and code:
+                all_codes[code] = name
+
+    print(f"[近{days}日涨停候选] 共 {len(all_codes)} 只股票")
+    return all_codes
+
+
+# ========== 数据获取：批量实时行情（腾讯API，带内存缓存） ==========
+
+def get_batch_realtime(codes):
+    """
+    批量获取股票实时行情（腾讯API，带 _REALTIME_CACHE 缓存）
+    参数: codes - 股票代码列表
+    返回: dict {code: {name, price, change_pct, volume, amount, amount_yi, turnover_rate, pe}}
+    """
+    if not codes:
+        return {}
+
+    unique_codes = list(dict.fromkeys(codes))
+    missing_codes = [c for c in unique_codes if c not in _REALTIME_CACHE]
+
+    if missing_codes:
+        tc_list = [_get_tencent_code(c) for c in missing_codes]
+        batch_size = 50
+        for i in range(0, len(tc_list), batch_size):
+            batch = tc_list[i:i + batch_size]
+            url = "https://qt.gtimg.cn/q=" + ",".join(batch)
+
+            try:
+                response = HTTP_SESSION.get(url, headers=HEADERS, timeout=10)
+                text = response.text
+
+                for line in text.strip().split("\n"):
+                    if not line.strip() or "=" not in line:
+                        continue
+                    value = line.split("=", 1)[1].strip().strip('"').strip(";")
+                    parts = value.split("~")
+                    if len(parts) >= 32:
+                        code = parts[2]
+                        name = parts[1]
+                        try:
+                            price = float(parts[3]) if parts[3] else 0.0
+                        except ValueError:
+                            price = 0.0
+                        try:
+                            change_pct = float(parts[32]) if parts[32] else 0.0
+                        except (ValueError, IndexError):
+                            change_pct = 0.0
+                        try:
+                            volume = float(parts[6]) if parts[6] else 0.0
+                        except (ValueError, IndexError):
+                            volume = 0.0
+                        try:
+                            amount = float(parts[37]) if len(parts) > 37 and parts[37] else 0.0
+                        except (ValueError, IndexError):
+                            amount = 0.0
+                        try:
+                            turnover_rate = float(parts[38]) if len(parts) > 38 and parts[38] else 0.0
+                        except (ValueError, IndexError):
+                            turnover_rate = 0.0
+                        try:
+                            pe = float(parts[39]) if len(parts) > 39 and parts[39] else 0.0
+                        except (ValueError, IndexError):
+                            pe = 0.0
+
+                        _REALTIME_CACHE[code] = {
+                            "name": name,
+                            "price": price,
+                            "change_pct": change_pct,
+                            "volume": volume,
+                            "amount": amount,
+                            "amount_yi": amount / 10000.0,
+                            "turnover_rate": turnover_rate,
+                            "pe": pe,
+                        }
+            except Exception as e:
+                print(f"[批量行情] 批次查询失败: {e}")
+                continue
+
+            if i + batch_size < len(tc_list):
+                time.sleep(0.2)
+
+    return {c: _REALTIME_CACHE[c] for c in unique_codes if c in _REALTIME_CACHE}
+
+
+def get_yesterday_zt_pool(date_str):
+    """获取上一交易日涨停板数据（用于断板筛选，复用共享涨停池缓存）"""
+    today = datetime.strptime(date_str, "%Y%m%d")
+    pool = []
+    for offset in range(1, 10):
+        prev = today - timedelta(days=offset)
+        prev_str = prev.strftime("%Y%m%d")
+        pool = _fetch_zt_pool_raw(prev_str, retries=3)
+        if pool:
+            break
+
+    if not pool:
+        print("[昨日涨停] 未找到近期涨停数据")
+        return []
+
+    result = []
+    for item in pool:
+        code = item.get("c", "")
+        name = item.get("n", "")
+        if "ST" in name:
+            continue
+        result.append({
+            "code": code,
+            "name": name,
+            "lbc": _parse_lbc(item.get("lbc", 0)),
+        })
+
     print(f"[昨日涨停] 获取到 {len(result)} 只非ST涨停股")
     return result
+
 
 # ========== 情绪周期分析模块 ==========
 
@@ -1105,7 +1094,7 @@ def _get_tencent_kline(stock_code, days=20):
     }
     
     try:
-        response = requests.get(url, params=params, headers=HEADERS, timeout=10)
+        response = HTTP_SESSION.get(url, params=params, headers=HEADERS, timeout=10)
         data = response.json()
     except Exception as e:
         return []
@@ -1155,7 +1144,7 @@ _TENCENT_KLINE_MAX_FAILS = 3
 _SINA_LAST_CALL = 0.0
 _SINA_MIN_INTERVAL = 0.3  # 秒
 
-# K线缓存：同一股票多次取数（40日/20日/10日）只发一次请求
+# K线缓存：统一一次拉取70日K线并按需切片，使连板(40日)/回调断板(60日)/N字(30日)/风格回放(70日)完全复用同一份缓存
 _KLINE_CACHE = {}  # {code: {"days": N, "data": [...]}}
 
 def _get_sina_kline(stock_code, days=20):
@@ -1181,7 +1170,7 @@ def _get_sina_kline(stock_code, days=20):
         if wait > 0:
             time.sleep(wait)
         _SINA_LAST_CALL = time.time()
-        response = requests.get(url, params=params, headers=HEADERS, timeout=10)
+        response = HTTP_SESSION.get(url, params=params, headers=HEADERS, timeout=10)
         response.encoding = "utf-8"
         raw = json.loads(response.text)
     except Exception:
@@ -1222,42 +1211,66 @@ def _get_sina_kline(stock_code, days=20):
 
 def get_stock_kline(stock_code, days=20):
     """
-    获取个股K线数据（带缓存 + 双源fallback + 失败退避重试）
-    - 缓存：同一股票取过多周期（40/20/10日）只发一次请求，取更长周期复用
+    获取个股K线数据（统一70日长周期缓存 + 双源fallback + 失败退避重试）
+    - 首次请求统一拉取 max(days, 70) 根日K线并缓存，按 days 切片返回，彻底消除 Step 7(70日) 缓存未命中重拉问题
     - 主源腾讯（连续3次失败自动熔断），备用源新浪（限流保护）
-    - 失败后等待1.5秒重试一轮
     """
     global _TENCENT_KLINE_FAILS
-    
-    # 命中缓存：已有更长或等长序列，直接切片返回
+
     cache = _KLINE_CACHE.get(stock_code)
-    if cache and cache["days"] >= days and len(cache["data"]) >= days:
-        return cache["data"][-days:]
-    
+    if cache and cache["days"] >= days:
+        data = cache["data"]
+        return data[-days:] if len(data) > days else data
+
+    fetch_days = max(days, 70)
     for attempt in range(2):
         # 主源：腾讯（未被熔断时）
         if _TENCENT_KLINE_FAILS < _TENCENT_KLINE_MAX_FAILS:
-            klines = _get_tencent_kline(stock_code, days=days)
+            klines = _get_tencent_kline(stock_code, days=fetch_days)
             if klines:
                 _TENCENT_KLINE_FAILS = 0
-                if not cache or len(klines) > len(cache["data"]):
-                    _KLINE_CACHE[stock_code] = {"days": days, "data": klines}
-                return klines
+                if not cache or fetch_days > cache["days"] or len(klines) > len(cache["data"]):
+                    _KLINE_CACHE[stock_code] = {"days": fetch_days, "data": klines}
+                return klines[-days:] if len(klines) > days else klines
             _TENCENT_KLINE_FAILS += 1
             if _TENCENT_KLINE_FAILS == _TENCENT_KLINE_MAX_FAILS:
                 print("[K线] 腾讯源连续3次失败（疑似WAF拦截），本轮降级为新浪备用源")
-        
+
         # 备用源：新浪（带限流）
-        klines = _get_sina_kline(stock_code, days=days)
+        klines = _get_sina_kline(stock_code, days=fetch_days)
         if klines:
-            if not cache or len(klines) > len(cache["data"]):
-                _KLINE_CACHE[stock_code] = {"days": days, "data": klines}
-            return klines
+            if not cache or fetch_days > cache["days"] or len(klines) > len(cache["data"]):
+                _KLINE_CACHE[stock_code] = {"days": fetch_days, "data": klines}
+            return klines[-days:] if len(klines) > days else klines
         if attempt < 1:
             time.sleep(1.5)  # 退避后重试一轮
-    
+
     print(f"[K线] {stock_code} 腾讯+新浪均取数失败")
     return []
+
+
+def prefetch_stock_klines(codes, days=70, max_workers=6):
+    """
+    并发预热K线缓存（仅在腾讯主源健康时并发，若降级新浪则串行限流保护）。
+    """
+    missing = [c for c in dict.fromkeys(codes) if c not in _KLINE_CACHE or _KLINE_CACHE[c]["days"] < days]
+    if not missing:
+        return
+    if _TENCENT_KLINE_FAILS >= _TENCENT_KLINE_MAX_FAILS:
+        for c in missing:
+            get_stock_kline(c, days=days)
+        return
+    # 先单探1只确认腾讯源可用，避免并发瞬间触发熔断计数竞态
+    get_stock_kline(missing[0], days=days)
+    rest = [c for c in missing[1:] if c not in _KLINE_CACHE or _KLINE_CACHE[c]["days"] < days]
+    if not rest:
+        return
+    if _TENCENT_KLINE_FAILS >= _TENCENT_KLINE_MAX_FAILS:
+        for c in rest:
+            get_stock_kline(c, days=days)
+        return
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        list(executor.map(lambda c: get_stock_kline(c, days=days), rest))
 
 def check_near_high(stock_code, days=10, high_days=60):
     """
@@ -1380,6 +1393,25 @@ def run_filters(renqi_data, zt_today, zt_yesterday, date_str):
     # 构建统一的人气排名（复盘网数据 + 换手率代理）
     print("[人气排名] 构建统一热度排名...")
     hotness_rank = build_unified_hotness_rank(renqi_data, list(all_candidate_codes))
+    realtime_huiluo = get_batch_realtime(list(recent_zt_candidates.keys()))
+
+    # 预先收集真正需要校验K线的主板候选股并并发预热70日K线（后续N字反包与近5日回放直接命中缓存）
+    kline_needed = []
+    for s in zt_today:
+        if not filter_st(s["name"]) and is_main_board(s["code"]):
+            kline_needed.append(s["code"])
+    for code, name in recent_zt_candidates.items():
+        rt = realtime_huiluo.get(code)
+        if not rt or rt["change_pct"] <= 0 or rt["change_pct"] > 8.0:
+            continue
+        if code in zt_today_codes or code in zt_yesterday_codes:
+            continue
+        if not filter_st(name) and is_main_board(code):
+            kline_needed.append(code)
+    for s in zt_yesterday:
+        if s["code"] not in zt_today_codes and not filter_st(s["name"]) and is_main_board(s["code"]):
+            kline_needed.append(s["code"])
+    prefetch_stock_klines(kline_needed, days=70)
     
     # ===== 条件1：连板股 =====
     # 今日涨停 + 20日内接近2个月高点(40日) + 非ST + 主板，按人气排名前20
@@ -1411,9 +1443,6 @@ def run_filters(renqi_data, zt_today, zt_yesterday, date_str):
     
     # ===== 条件2：回调股 =====
     # 今日涨0-8% + 今日未涨停 + 昨日未涨停 + 成交额放大 + 20日内有涨停 + 20日内接近3个月高点 + 非ST + 主板
-    # 从全量近20日涨停池筛选，换手率数据已在hotness_rank中
-    realtime_huiluo = get_batch_realtime(list(recent_zt_candidates.keys()))
-    
     huiluo = []
     for code, name in recent_zt_candidates.items():
         rt = realtime_huiluo.get(code)
@@ -1606,48 +1635,9 @@ HOT_SECTORS_NZI = {
 
 def get_nzi_realtime_detail(codes):
     """
-    批量获取实时行情（含PE、成交额）
-    腾讯API: parts[39]=PE, parts[37]=成交额(万元), parts[38]=换手率
+    批量获取实时行情（含PE、成交额）——直接复用全局 _REALTIME_CACHE
     """
-    if not codes:
-        return {}
-    tc_list = [f'sh{c}' if c.startswith('6') else f'sz{c}' for c in codes]
-    result = {}
-    batch_size = 50
-    for i in range(0, len(tc_list), batch_size):
-        batch = tc_list[i:i + batch_size]
-        url = "https://qt.gtimg.cn/q=" + ",".join(batch)
-        try:
-            resp = requests.get(url, headers=HEADERS, timeout=10)
-            for line in resp.text.strip().split("\n"):
-                if "=" not in line:
-                    continue
-                val = line.split("=", 1)[1].strip().strip('"').strip(";")
-                parts = val.split("~")
-                if len(parts) >= 39:
-                    code = parts[2]
-                    pe = 0
-                    try:
-                        pe = float(parts[39]) if len(parts) > 39 and parts[39] else 0
-                    except (ValueError, TypeError):
-                        pe = 0
-                    amount_wan = 0
-                    try:
-                        amount_wan = float(parts[37]) if len(parts) > 37 and parts[37] else 0
-                    except (ValueError, TypeError):
-                        amount_wan = 0
-                    result[code] = {
-                        "name": parts[1],
-                        "price": float(parts[3]) if parts[3] else 0,
-                        "change_pct": float(parts[32]) if len(parts) > 32 and parts[32] else 0,
-                        "pe": pe,
-                        "amount_yi": amount_wan / 10000,  # 万元→亿元
-                        "turnover_rate": float(parts[38]) if len(parts) > 38 and parts[38] else 0,
-                    }
-            time.sleep(0.3)
-        except Exception as e:
-            print(f"[N字反包] 行情查询失败: {e}")
-    return result
+    return get_batch_realtime(codes)
 
 
 # ========== 东方财富人气排名（N字反包专用）==========
@@ -1679,7 +1669,7 @@ def get_em_popularity_top100():
     }
     result_map = {}
     try:
-        res = requests.post(url, data=json.dumps(data), headers=EM_RANK_HEADERS, timeout=15)
+        res = HTTP_SESSION.post(url, data=json.dumps(data), headers=EM_RANK_HEADERS, timeout=15)
         text = res.json()
         for item in text.get('data', []):
             sc = item.get('sc', '')  # 如 SH688836
@@ -1708,7 +1698,7 @@ def get_em_single_stock_rank(code):
         "srcSecurityCode": src_code
     }
     try:
-        res = requests.post(url, data=json.dumps(data), headers=EM_RANK_HEADERS, timeout=10)
+        res = HTTP_SESSION.post(url, data=json.dumps(data), headers=EM_RANK_HEADERS, timeout=10)
         text = res.json()
         rank_list = text.get('data', [])
         if rank_list and isinstance(rank_list, list):
@@ -1728,8 +1718,6 @@ def get_em_batch_stock_ranks(codes, top100_map=None):
     - 不在的通过getCurrentList逐个查询（5线程并发）
     返回: dict {code: rank}，rank=0表示查询失败，rank>0为实际排名
     """
-    from concurrent.futures import ThreadPoolExecutor, as_completed
-
     top100_map = top100_map or {}
     result = {}
     need_query = []
@@ -1777,63 +1765,29 @@ def get_nzi_recent_zt_dates(date_str, num_days=4):
 
 
 def get_nzi_zt_pool(date_str):
-    """获取涨停板数据（含hybk行业板块字段）"""
-    url = "https://push2ex.eastmoney.com/getTopicZTPool"
-    params = {
-        "ut": "7eea3edcaed734bea9cbfc24409ed989",
-        "dpt": "wz.ztzt",
-        "Pageindex": "0",
-        "Pagesize": "500",
-        "sort": "fbt:asc",
-        "date": date_str,
-        "_": str(int(time.time() * 1000)),
-    }
-    data = None
-    for attempt in range(3):
-        try:
-            params["_"] = str(int(time.time() * 1000))
-            resp = requests.get(url, params=params, headers=HEADERS, timeout=15)
-            data = resp.json()
-            break
-        except Exception as e:
-            print(f"[N字反包] 获取{date_str}涨停板第{attempt + 1}次失败: {e}")
-            data = None
-            if attempt < 2:
-                time.sleep(3)
-    if data is None:
+    """获取涨停板数据（含hybk行业板块字段，复用全局涨停池缓存）"""
+    pool = _fetch_zt_pool_raw(date_str, retries=3)
+    if not pool:
         return []
-    try:
-        if not data.get("data") or not data["data"].get("pool"):
-            return []
-        result = []
-        for item in data["data"]["pool"]:
-            name = item.get("n", "")
-            if "ST" in name:
-                continue
-            code = item.get("c", "")
-            lbc = item.get("lbc", 0)
-            if isinstance(lbc, str):
-                try:
-                    lbc = int(lbc)
-                except:
-                    lbc = 0
-            result.append({
-                "code": code,
-                "name": name,
-                "lbc": lbc,
-                "hybk": item.get("hybk", ""),
-            })
-        return result
-    except Exception as e:
-        print(f"[N字反包] 获取{date_str}涨停板失败: {e}")
-        return []
+    result = []
+    for item in pool:
+        name = item.get("n", "")
+        if "ST" in name:
+            continue
+        result.append({
+            "code": item.get("c", ""),
+            "name": name,
+            "lbc": _parse_lbc(item.get("lbc", 0)),
+            "hybk": item.get("hybk", ""),
+        })
+    return result
 
 
 def run_nzi_filter(date_str, max_count=20):
     """
-    N字反包选股（V2逻辑，满分30分评分）
-    条件：主板 + 近4天有涨停且今天断板 + 断板≥2天 + 上升趋势 + 缩量企稳MA5 + 不破MA10 + 热门概念
-    返回: list[dict]（含name, code, score等，兼容create_stock_image）
+    N字反包选股（V2逻辑，满分30+4分评分）
+    优化：先做热门行业+K线技术形态硬条件初筛（并发预热K线），仅对通过技术初筛的 ~10 只标的查询东财人气与实时PE，
+    省去对 ~200 只不符合形态候选股的逐只东财人气 POST 请求，选股与评分结果100%不变。
     """
     print("\n[N字反包] 开始筛选...")
 
@@ -1857,7 +1811,6 @@ def run_nzi_filter(date_str, max_count=20):
                 all_zt[code]["lbc_max"] = max(all_zt[code]["lbc_max"], item["lbc"])
             if hybk:
                 sector_zt_count[hybk] = sector_zt_count.get(hybk, 0) + 1
-        time.sleep(0.5)
 
     today_pool = get_nzi_zt_pool(date_str)
     today_zt_codes = set(item["code"] for item in today_pool)
@@ -1873,20 +1826,26 @@ def run_nzi_filter(date_str, max_count=20):
 
     print(f"[N字反包] 断板候选: {len(candidates)} 只")
 
-    # ===== 获取东方财富人气排名（用于过滤低人气股票）=====
-    candidate_codes = [c["code"] for c in candidates]
-    em_top100 = get_em_popularity_top100()
-    em_ranks = get_em_batch_stock_ranks(candidate_codes, em_top100)
-    # 统计人气分布
-    high_pop = sum(1 for v in em_ranks.values() if 0 < v <= 100)
-    mid_pop = sum(1 for v in em_ranks.values() if 100 < v <= 500)
-    low_pop = sum(1 for v in em_ranks.values() if 500 < v <= 1000)
-    ultra_low = sum(1 for v in em_ranks.values() if v > 1000)
-    no_data = sum(1 for v in em_ranks.values() if v == 0)
-    print(f"[N字反包] 人气分布: Top100内{high_pop}只 | 101-500名{mid_pop}只 | 501-1000名{low_pop}只 | 1000名外{ultra_low}只 | 无数据{no_data}只")
-
-    qualified = []
+    # 先过滤热门板块硬条件，减少无效K线请求
+    sector_matched = []
     for c in candidates:
+        sector = c["hybk"] or ""
+        hot_cat = ""
+        for cat, keywords in HOT_SECTORS_NZI.items():
+            for kw in keywords:
+                if kw in sector:
+                    hot_cat = cat
+                    break
+            if hot_cat:
+                break
+        if hot_cat:
+            c["hot_cat"] = hot_cat
+            sector_matched.append(c)
+
+    prefetch_stock_klines([c["code"] for c in sector_matched], days=70)
+
+    tech_passed = []
+    for c in sector_matched:
         code = c["code"]
         klines = get_stock_kline(code, days=30)
         if not klines or len(klines) < 20:
@@ -1949,25 +1908,25 @@ def run_nzi_filter(date_str, max_count=20):
         if today_chg < -5:
             continue
 
-        sector = c["hybk"] or ""
-        hot_cat = ""
-        for cat, keywords in HOT_SECTORS_NZI.items():
-            for kw in keywords:
-                if kw in sector:
-                    hot_cat = cat
-                    break
-            if hot_cat:
-                break
-        if not hot_cat:
-            continue
+        tech_passed.append((c, price, ma5, ma10, ma5_diff, vol_ratio, lianban, days_after, max_drop, today_chg))
 
-        rt_data = get_nzi_realtime_detail([code])
-        r = rt_data.get(code, {})
+    # 仅对通过技术筛选的标的批量查实时PE与东财人气排名
+    passed_codes = [item[0]["code"] for item in tech_passed]
+    rt_map = get_nzi_realtime_detail(passed_codes)
+    em_top100 = get_em_popularity_top100() if passed_codes else {}
+    em_ranks = get_em_batch_stock_ranks(passed_codes, em_top100) if passed_codes else {}
+
+    qualified = []
+    for c, price, ma5, ma10, ma5_diff, vol_ratio, lianban, days_after, max_drop, today_chg in tech_passed:
+        code = c["code"]
+        sector = c["hybk"] or ""
+        hot_cat = c["hot_cat"]
+        r = rt_map.get(code, {})
         pe = r.get("pe", 0)
         amount = r.get("amount_yi", 0)
         turnover = r.get("turnover_rate", 0)
 
-        # ===== 评分（满分30）=====
+        # ===== 评分（满分30+4）=====
         score = 0
         if 2 <= days_after <= 4:
             score += 3
@@ -2030,7 +1989,6 @@ def run_nzi_filter(date_str, max_count=20):
             score += 2
         elif 301 <= em_rank <= 500:
             score += 1
-        # 排名>500或无数据不加分
 
         qualified.append({
             "name": c["name"], "code": code, "score": score,
@@ -2039,11 +1997,9 @@ def run_nzi_filter(date_str, max_count=20):
             "days_after": days_after, "today_chg": r.get("change_pct", today_chg),
             "em_rank": em_rank,
         })
-        time.sleep(0.1)
 
     # ===== 人气过滤：排除排名>1000的低人气股票（排名查询失败的保留）=====
     EM_RANK_THRESHOLD = 1000
-    before_filter = len(qualified)
     filtered_detail = [f"{q['name']}({q['code']})#{q['em_rank']}" for q in qualified if q["em_rank"] > EM_RANK_THRESHOLD]
     qualified = [q for q in qualified if q["em_rank"] == 0 or q["em_rank"] <= EM_RANK_THRESHOLD]
     if filtered_detail:
@@ -2079,44 +2035,20 @@ def _se_mean(values):
 
 def _se_fetch_pool(date_str):
     """
-    直接请求某日的涨停池（不含ST股）。
-    该接口偶尔只返回一部分股票（返回数量少于接口给出的总数），所以校验数量：不全时重试，取最全的一次。
+    复用全局 _fetch_zt_pool_raw 缓存（已自带重试与 tc 完整性校验）。
     """
-    best, total = [], None
-    url = "https://push2ex.eastmoney.com/getTopicZTPool"
-    for attempt in range(4):
-        params = {
-            "ut": "7eea3edcaed734bea9cbfc24409ed989",
-            "dpt": "wz.ztzt",
-            "Pageindex": "0",
-            "Pagesize": "500",
-            "sort": "fbt:asc",
-            "date": date_str,
-            "_": str(int(time.time() * 1000)),
-        }
-        try:
-            payload = (requests.get(url, params=params, headers=HEADERS, timeout=15).json() or {}).get("data") or {}
-        except Exception:
-            payload = {}
-        pool = payload.get("pool") or []
-        total = payload.get("tc", total)
-        if len(pool) > len(best):
-            best = pool
-        if not pool or (payload.get("tc") is not None and len(pool) >= payload["tc"]):
-            break          # 没有数据（非交易日或超出可查范围），或者已经取全
-        time.sleep(0.5)
-    if best and total and len(best) < total:
-        print(f"[风格赚钱效应] {date_str} 涨停池只取到 {len(best)}/{total} 只")
-
+    pool = _fetch_zt_pool_raw(date_str, retries=4)
     result = []
-    for item in best:
+    for item in pool:
         name = item.get("n", "")
         if "ST" in name:
             continue
-        lbc = item.get("lbc", 0)
-        if isinstance(lbc, str):
-            lbc = int(lbc) if lbc.isdigit() else 0
-        result.append({"code": item.get("c", ""), "name": name, "lbc": lbc, "hybk": item.get("hybk", "")})
+        result.append({
+            "code": item.get("c", ""),
+            "name": name,
+            "lbc": _parse_lbc(item.get("lbc", 0)),
+            "hybk": item.get("hybk", ""),
+        })
     return result
 
 
@@ -2358,6 +2290,7 @@ def analyze_style_effect(date_str, days=5):
         print("[风格赚钱效应] 没有取到候选股票，跳过")
         return None
 
+    prefetch_stock_klines(sorted(codes), days=70)
     klines_map = {}
     for code in sorted(codes):
         klines = get_stock_kline(code, days=70)
@@ -2582,14 +2515,30 @@ def create_style_image(result, filename, date_str):
 
 # ========== 主流程 ==========
 
+def _resolve_screener_output_dir():
+    env_dir = os.environ.get("STOCK_OUTPUT_DIR")
+    if env_dir:
+        os.makedirs(env_dir, exist_ok=True)
+        return env_dir
+    if os.path.isdir("/workspace") and os.access("/workspace", os.W_OK):
+        out = "/workspace/stock_images"
+        os.makedirs(out, exist_ok=True)
+        return out
+    os.makedirs(SCRIPT_DIR, exist_ok=True)
+    return SCRIPT_DIR
+
+
 def main():
     """主执行函数"""
+    import sys
+    no_push = "--no-push" in sys.argv[1:]
+
     beijing_now = get_beijing_now()
     print(f"=== A股每日筛选任务开始 ===")
     print(f"当前时间(北京时间): {beijing_now.strftime('%Y-%m-%d %H:%M:%S')}")
     
     # 周末直接跳过（避免重复推送上一交易日数据）
-    if beijing_now.weekday() >= 5:
+    if beijing_now.weekday() >= 5 and "--force" not in sys.argv[1:]:
         print("今日为周末非交易日，跳过执行")
         return
     
@@ -2609,8 +2558,6 @@ def main():
         print("人气榜数据为空，任务终止")
         return
     
-    time.sleep(1)
-    
     print("\n[Step 2] 获取今日涨停数据...")
     zt_today = get_zt_pool(date_str)
     
@@ -2618,8 +2565,6 @@ def main():
     if not zt_today:
         print("[严重] 今日涨停池为空（接口故障或数据未生成），任务终止，不推送空图")
         return
-    
-    time.sleep(1)
     
     print("\n[Step 3] 获取昨日涨停数据...")
     zt_yesterday = get_yesterday_zt_pool(date_str)
@@ -2638,7 +2583,7 @@ def main():
     
     # ===== Step 3: 生成图片 =====
     print("\n[Step 5] 生成图片...")
-    output_dir = "/workspace/stock_images"
+    output_dir = _resolve_screener_output_dir()
     
     lianban_img = create_stock_image("连板股", data["lianban"], f"{output_dir}/连板_{date_str}.png", date_display)
     huiluo_img = create_stock_image("回调股", data["huiluo"], f"{output_dir}/回调_{date_str}.png", date_display)
@@ -2650,7 +2595,7 @@ def main():
     nzi_img = create_stock_image("N字反包", nzi_stocks, f"{output_dir}/N字反包_{date_str}.png", date_display)
 
     # ===== Step 5.5: 情绪周期分析（不再生成/推送图片，复盘PDF已包含） =====
-    print("\n[Step 5.5] 情绪周期分析（仅日志，不生成图片）...")
+    print("\n[Step 5.5] 情绪周期分析（仅日志，并落盘供任务二PDF复盘直接复用）...")
     breadth = get_market_breadth()
     index_data = get_index_data()
     zhaban = get_zhaban_count(date_str)
@@ -2661,12 +2606,38 @@ def main():
     print(f"  涨停:{sentiment['zt_count']} 跌停:{sentiment['dt_count']} 连板高度:{sentiment['max_lbc']}板")
     print(f"  晋级率:{sentiment['jinji_rate']:.0f}% 炸板率:{sentiment['zhaban_rate']:.0f}% 涨跌比:{sentiment['up_down_ratio']:.1f}")
 
+    # 落盘缓存供任务二 market_data_prefetch.py 复用，消除二次请求与重复搜索消耗
+    try:
+        cache_file = os.path.join(output_dir, f"screener_cache_{date_str}.json")
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump({
+                "date_str": date_str,
+                "breadth": breadth,
+                "index_data": index_data,
+                "zhaban": zhaban,
+                "dieting": dieting,
+                "sentiment": sentiment,
+                "zt_today": zt_today,
+                "zt_yesterday": zt_yesterday,
+                "selected": {
+                    "lianban": data["lianban"],
+                    "huiluo": data["huiluo"],
+                    "duanban": data["duanban"],
+                    "nzi": nzi_stocks,
+                },
+            }, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"[缓存] 落盘 screener_cache 失败（不影响主流程）: {e}")
+
     # ===== Step 6: 推送图片（不再推送情绪周期图片） =====
-    print("\n[Step 6] 推送图片...")
-    send_image(lianban_img)
-    send_image(huiluo_img)
-    send_image(duanban_img)
-    send_image(nzi_img)
+    if no_push:
+        print("\n[Step 6] [--no-push] 跳过前4张图片推送")
+    else:
+        print("\n[Step 6] 推送图片...")
+        send_image(lianban_img)
+        send_image(huiluo_img)
+        send_image(duanban_img)
+        send_image(nzi_img)
 
     # ===== Step 7: 近5日风格赚钱效应（新增；在4张图推送之后执行，失败不影响上面4张图）=====
     try:
@@ -2674,7 +2645,8 @@ def main():
         style = analyze_style_effect(date_str, days=5)
         if style:
             style_img = create_style_image(style, f"{output_dir}/风格赚钱效应_{date_str}.png", date_display)
-            send_image(style_img)
+            if not no_push:
+                send_image(style_img)
             for line in style["verdict"]:
                 print(f"  {line}")
     except Exception as e:
