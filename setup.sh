@@ -57,8 +57,8 @@ if python3 -c "import requests, bs4, PIL, reportlab" >/dev/null 2>&1; then
     echo "  ✅ Python 依赖已就绪"
 else
     echo "  正在安装 requests, beautifulsoup4, pillow, reportlab..."
-    (sudo apt-get update -qq && sudo apt-get install -y -qq python3-requests python3-bs4 python3-pil python3-reportlab) \
-        || pip install requests beautifulsoup4 pillow reportlab --break-system-packages -q
+    python3 -m pip install -q requests beautifulsoup4 pillow reportlab \
+        || python3 -m pip install -q --break-system-packages requests beautifulsoup4 pillow reportlab
     python3 -c "import requests, bs4, PIL, reportlab" && echo "  ✅ Python 依赖安装完成"
 fi
 

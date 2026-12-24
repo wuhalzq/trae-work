@@ -120,7 +120,7 @@ def fetch_sector_rankings(board_type="concept", top_n=15, bottom_n=8):
     board_type='industry' -> m:90+t:2 (行业板块)
     字段: f12代码, f14名称, f3涨跌幅, f62主力净流入(元), f128领涨股, f136领涨股涨跌幅
     """
-    fs = "m:90+t:3" if board_type == "concept" else "m:90+t:2"
+    fs = "m:90 t:3" if board_type == "concept" else "m:90 t:2"
     fid = "f3" if board_type == "concept" else "f62"
     url = "https://push2.eastmoney.com/api/qt/clist/get"
 
