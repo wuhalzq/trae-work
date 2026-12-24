@@ -743,7 +743,7 @@ def get_index_data():
                     continue
                 name = sina_indices.get(code, data[0])
                 try:
-                    price = float(data[1])
+                    price = float(data[3])
                     prev_close = float(data[2])
                     amount = float(data[9]) / 100000000  # 成交额转为亿元
                 except (ValueError, IndexError):

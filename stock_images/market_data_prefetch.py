@@ -85,8 +85,8 @@ def fetch_full_indices():
         data = _http_get_json("https://push2.eastmoney.com/api/qt/ulist.np/get", params)
         diffs = (data.get("data") or {}).get("diff") or []
     except Exception as e:
-        print(f"[预取] 指数接口请求失败（可由搜索兜底）: {e}")
-        return [], 0.0
+        print(f"[预取] 东财指数接口请求失败，切换新浪兜底: {e}")
+        return _fetch_full_indices_sina()
 
     by_code = {str(item.get("f12", "")): item for item in diffs}
     rows = []
@@ -107,6 +107,72 @@ def fetch_full_indices():
         amt_str = "—" if code == "000300" else f"{amt_yi:.0f}亿"
         price_str = f"{price:.2f}" if isinstance(price, (int, float)) else str(price)
         rows.append([label, price_str, pct_str, amt_str])
+
+    if not rows:
+        return _fetch_full_indices_sina()
+
+    total_yi = sh_amt + sz_amt
+    if total_yi > 0:
+        rows.append(["沪深两市合计", "—", "—", f"{total_yi:.0f}亿"])
+    return rows, round(total_yi, 1)
+
+
+def _fetch_full_indices_sina():
+    """新浪指数兜底（当 push2.eastmoney.com 不可达时使用）"""
+    import re
+    sina_map = [
+        ("sh000001", "上证指数"),
+        ("sz399001", "深证成指"),
+        ("sz399006", "创业板指"),
+        ("sh000688", "科创50"),
+        ("bj899050", "北证50"),
+        ("sh000300", "沪深300"),
+    ]
+    url = "https://hq.sinajs.cn/list=" + ",".join(k for k, _ in sina_map)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": HEADERS["User-Agent"],
+            "Referer": "https://finance.sina.com.cn/",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            text = resp.read().decode("gbk", errors="ignore")
+    except Exception as e:
+        print(f"[预取] 新浪指数兜底也失败（可由搜索兜底）: {e}")
+        return [], 0.0
+
+    parsed = {}
+    for line in text.strip().splitlines():
+        m = re.search(r'hq_str_(\w+)="(.+)"', line)
+        if not m:
+            continue
+        code, body = m.group(1), m.group(2)
+        parts = body.split(",")
+        if len(parts) < 10:
+            continue
+        try:
+            prev_close = float(parts[2])
+            price = float(parts[3])
+            amt_yi = float(parts[9]) / 1e8
+        except (ValueError, IndexError):
+            continue
+        pct = ((price - prev_close) / prev_close * 100) if prev_close > 0 else 0.0
+        parsed[code] = (price, pct, amt_yi)
+
+    rows = []
+    sh_amt = sz_amt = 0.0
+    for code, label in sina_map:
+        if code not in parsed:
+            continue
+        price, pct, amt_yi = parsed[code]
+        if code == "sh000001":
+            sh_amt = amt_yi
+        elif code == "sz399001":
+            sz_amt = amt_yi
+        amt_str = "—" if code == "sh000300" else f"{amt_yi:.0f}亿"
+        rows.append([label, f"{price:.2f}", f"{pct:+.2f}%", amt_str])
 
     total_yi = sh_amt + sz_amt
     if total_yi > 0:
