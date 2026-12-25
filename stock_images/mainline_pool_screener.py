@@ -78,9 +78,10 @@ def run_mainline_pool(date_str):
             sec_days[hy].add(ds_i)
 
     today_sec = Counter((s.get("hybk") or "").strip() for s in zt_today if not v1.filter_st(s.get("name", "")))
+    # 方案D：近5日>=2天进前6 或 累计>=4只涨停，且当日仍有涨停活口（纳入新主线/次主线）
     main_alive = {
         hy for hy, dset in sec_days.items()
-        if (len(dset) >= 3 or (len(dset) >= 2 and sec_cnt[hy] >= 6)) and today_sec[hy] >= 1
+        if (len(dset) >= 2 or sec_cnt[hy] >= 4) and today_sec[hy] >= 1
     }
 
     # 2. 近15日主板涨停辨识度池
@@ -149,24 +150,24 @@ def run_mainline_pool(date_str):
                 modes.append("断板承接")
                 details.append(f"断板第{days_since}天守5日线")
 
-        # 模式二：10日线缩量低吸
+        # 模式二：10日线缩量低吸（方案C：缩量上限放宽至85%）
         ma10 = calc_ma(closes, 10)
         if ma10 and ma10 > 0:
             dist10 = (today_k["close"] - ma10) / ma10 * 100.0
             peak_v = max(vols[-20:])
             vr = (sum(vols[-3:]) / 3.0 / peak_v) if peak_v > 0 else 1.0
-            if -1.5 <= dist10 <= 6.5 and vr <= 0.72 and -7.5 <= chg_t <= 5.5:
+            if -1.5 <= dist10 <= 6.5 and vr <= 0.85 and -7.5 <= chg_t <= 5.5:
                 modes.append("10日线低吸")
                 details.append(f"距MA10 {dist10:+.1f}% 缩量{int(vr*100)}%")
 
-        # 模式三：企稳二波
+        # 模式三：企稳二波（方案C：红K量能下限放宽至0.90x）
         high30 = max(k["high"] for k in kl[-30:])
         min_c15 = min(k["close"] for k in kl[-15:])
         max_dd = (high30 - min_c15) / high30 * 100.0 if high30 > 0 else 0
         avg_v5 = sum(k["volume"] for k in kl[-6:-1]) / 5.0
         v_exp = (today_k["volume"] / avg_v5) if avg_v5 > 0 else 0
         is_red = today_k["close"] > today_k["open"] and today_k["close"] >= prev_k["close"]
-        if 12.0 <= max_dd <= 45.0 and today_k["close"] <= high30 * 1.02 and is_red and 1.05 <= v_exp <= 2.6:
+        if 12.0 <= max_dd <= 45.0 and today_k["close"] <= high30 * 1.02 and is_red and 0.90 <= v_exp <= 2.6:
             modes.append("企稳二波")
             details.append(f"回撤{max_dd:.0f}%红K 量{v_exp:.1f}x")
 
