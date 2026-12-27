@@ -384,8 +384,12 @@ def generate_pdf(data, output_path, report_date_str=None):
         story.append(_)
     index_data = data.get('index', [])
     if index_data:
-        index_header = [["指数", "收盘", "涨跌幅", "成交额"]]
-        index_table = create_table(index_header + strip_header_row(index_data, index_header[0]), col_widths=[1.8*inch, 1.4*inch, 1.2*inch, 1.2*inch])
+        if isinstance(index_data[0], (list, tuple)) and len(index_data[0]) == 3:
+            index_header = [["细分概念", "催化消息", "发酵热度"]]
+            index_table = create_table(index_header + strip_header_row(index_data, index_header[0]), col_widths=[1.4*inch, 3.2*inch, 1.0*inch])
+        else:
+            index_header = [["指数", "收盘", "涨跌幅", "成交额"]]
+            index_table = create_table(index_header + strip_header_row(index_data, index_header[0]), col_widths=[1.8*inch, 1.4*inch, 1.2*inch, 1.2*inch])
         if index_table:
             story.append(index_table)
             story.append(Spacer(1, 0.15*inch))
