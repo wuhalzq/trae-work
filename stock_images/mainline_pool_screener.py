@@ -43,7 +43,11 @@ def run_mainline_pool(date_str):
     renqi_data = v1.get_renqi_data_with_fallback()
     renqi_map = {item["code"]: item["rank"] for item in renqi_data}
 
-    base_dt = datetime.strptime(date_str, "%Y%m%d")
+    if isinstance(date_str, datetime):
+        base_dt = date_str
+        date_str = date_str.strftime("%Y%m%d")
+    else:
+        base_dt = datetime.strptime(str(date_str), "%Y%m%d")
     hist = []
     for offset in range(0, 30):
         if len(hist) >= 15:
