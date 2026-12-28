@@ -506,90 +506,50 @@ def render_mainline_pool_image(res, filename):
 
 def render_top3_anchors_image(res, filename):
     groups = res.get("top3_anchors", [])
-    width = 1280
-    header_h = 165
-    group_h = 46
-    row_h = 50
-    footer_h = 78
+    rows_data = []
+    for g in groups:
+        for s in g["stocks"]:
+            rows_data.append((s["name"][:6], s["code"], g["hybk"], s["role"], s["watch"]))
 
-    total_rows = sum(max(len(g["stocks"]), 1) for g in groups)
-    height = header_h + len(groups) * (group_h + 10) + total_rows * row_h + footer_h + 24
+    width = 1120
+    title_h = 56
+    th_h = 44
+    row_h = 44
+    pad = 16
+    height = pad + title_h + th_h + max(len(rows_data), 1) * row_h + pad
 
-    img = Image.new("RGB", (width, height), color="#121420")
+    img = Image.new("RGB", (width, height), color="#ffffff")
     draw = ImageDraw.Draw(img)
-    f_title, f_sub, f_th, f_td, f_sm = _load_fonts()
+    _, _, f_th, f_td, f_sm = _load_fonts()
+    try:
+        f_title = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 26)
+    except Exception:
+        f_title = f_th
 
-    # 顶部标题
-    draw.rectangle([(0, 0), (width, 115)], fill="#1b2238")
-    t_str = f"★ 最强3大主线核心锚点 ({res['date']})"
+    # 极简标题（无多余数字/符号，避免OCR误识别）
+    t_str = f"最强3大主线核心锚点 {res['date']}"
     tb = draw.textbbox((0, 0), t_str, font=f_title)
-    draw.text(((width - (tb[2] - tb[0])) // 2, 16), t_str, fill="#ffd166", font=f_title)
+    draw.text(((width - (tb[2] - tb[0])) // 2, pad + 10), t_str, fill="#111111", font=f_title)
 
-    g_names = " · ".join(f"{g['hybk']}(今{g['today_cnt']}板/5日{g['cnt_5d']}板)" for g in groups)
-    sub_str = f"当日非ST涨停 {res['zt_count']} 只 | Top3主线：{g_names}"
-    sb = draw.textbbox((0, 0), sub_str, font=f_sub)
-    draw.text(((width - (sb[2] - sb[0])) // 2, 72), sub_str, fill="#a8dadc", font=f_sub)
+    # 5列布局：股票名称 | 代码 | 题材 | 锚点定位 | 锚点意义
+    cols = [24, 155, 275, 485, 650]
+    headers = ["股票名称", "代码", "题材", "锚点定位", "锚点意义"]
 
-    # 表头
-    draw.rectangle([(0, 115), (width, header_h)], fill="#0f3460")
-    draw.text((24, 128), "核心标的", fill="#ffffff", font=f_th)
-    draw.text((150, 128), "代码", fill="#ffffff", font=f_th)
-    draw.text((255, 128), "锚点定位", fill="#ffffff", font=f_th)
-    draw.text((410, 128), "今日状态与涨跌", fill="#ffffff", font=f_th)
-    draw.text((660, 128), "辨识度(历史板/额/人气)", fill="#ffffff", font=f_th)
-    draw.text((905, 128), "盯盘锚点意义", fill="#ffffff", font=f_th)
+    y_th = pad + title_h
+    draw.rectangle([(12, y_th), (width - 12, y_th + th_h)], fill="#f0f2f5", outline="#d9d9d9")
+    for x, h in zip(cols, headers):
+        draw.text((x, y_th + 10), h, fill="#111111", font=f_th)
 
-    role_colors = {
-        "连板高度龙": "#ff595e",
-        "刚断板高标": "#ffca3a",
-        "当日涨停先锋": "#ff924c",
-        "容量趋势中军": "#4ecdc4",
-        "人气辨识度": "#8ecae6",
-    }
-
-    y = header_h + 8
-    for g_idx, g in enumerate(groups, 1):
-        # 主线分组条
-        draw.rectangle([(12, y), (width - 12, y + group_h - 4)], fill="#1e2a4a")
-        draw.rectangle([(12, y), (18, y + group_h - 4)], fill="#ffd166")
-        sec_title = (
-            f"【主线 {g_idx}】 {g['hybk']}    |    "
-            f"今日涨停 {g['today_cnt']} 只 · 近5日累计 {g['cnt_5d']} 只 · "
-            f"5日进前六 {g['days_5d']} 天 · 最高 {g['today_max_lbc']} 连板"
-        )
-        draw.text((30, y + 10), sec_title, fill="#ffd166", font=f_th)
-        y += group_h
-
-        stocks = g["stocks"]
-        if not stocks:
-            draw.text((36, y + 12), "暂无符合条件的主板核心标的", fill="#888888", font=f_td)
-            y += row_h
-        else:
-            for i, s in enumerate(stocks):
-                if i % 2 == 1:
-                    draw.rectangle([(0, y - 2), (width, y + row_h - 2)], fill="#181c2e")
-                draw.text((24, y + 10), s["name"][:6], fill="#ffffff", font=f_td)
-                draw.text((150, y + 10), s["code"], fill="#00d9ff", font=f_td)
-                rc = role_colors.get(s["role"], "#ffffff")
-                draw.text((255, y + 11), s["role"], fill=rc, font=f_sm)
-
-                st_color = "#ff6b6b" if s["chg_t"] >= 9.5 else ("#ff9f9f" if s["chg_t"] > 0 else "#52d17c")
-                draw.text((410, y + 11), s["status"], fill=st_color, font=f_sm)
-
-                rk = f"#{s['renqi_rank']}" if s["renqi_rank"] < 500 else "—"
-                draw.text((660, y + 11), f"{s['max_lbc']}板/{s['zt_cnt']}涨停 | {s['amt_yi']:.1f}亿 | {rk}", fill="#ffd166", font=f_sm)
-                draw.text((905, y + 11), s["watch"], fill="#d8dee9", font=f_sm)
-                y += row_h
-        y += 8
-
-    # 底部提示
-    draw.rectangle([(0, height - footer_h), (width, height)], fill="#1b2238")
-    tip1 = "用法：锚点股不一定要买，用于盘中判断主线强弱——连板龙不核按钮、中军守5日线、断板高标有承接 = 主线健康！"
-    tip2 = "配合第6张图《主线辨识度候选池》使用：锚点健康时做低吸/承接；若核心锚点集体转弱或跌停，果断放弃该主线。"
-    b1 = draw.textbbox((0, 0), tip1, font=f_sm)
-    b2 = draw.textbbox((0, 0), tip2, font=f_sm)
-    draw.text(((width - (b1[2] - b1[0])) // 2, height - 64), tip1, fill="#ffd166", font=f_sm)
-    draw.text(((width - (b2[2] - b2[0])) // 2, height - 34), tip2, fill="#a8dadc", font=f_sm)
+    y = y_th + th_h
+    for i, (name, code, theme, role, watch) in enumerate(rows_data):
+        bg = "#ffffff" if i % 2 == 0 else "#fafafa"
+        draw.rectangle([(12, y), (width - 12, y + row_h)], fill=bg, outline="#e8e8e8")
+        draw.text((cols[0], y + 10), name, fill="#111111", font=f_td)
+        draw.text((cols[1], y + 10), code, fill="#111111", font=f_td)
+        draw.text((cols[2], y + 11), theme, fill="#333333", font=f_sm)
+        draw.text((cols[3], y + 11), role, fill="#333333", font=f_sm)
+        draw.text((cols[4], y + 11), watch, fill="#555555", font=f_sm)
+        y += row_h
 
     img.save(filename, "PNG")
     print(f"已生成: {filename}")
