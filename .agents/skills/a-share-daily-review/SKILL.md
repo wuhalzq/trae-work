@@ -21,16 +21,17 @@ bash setup.sh
 
 ---
 
-## 任务一：股票筛选图片生成与推送（5+1张图）
+## 任务一：股票筛选图片生成与推送（5+2张图）
 
-执行优化后的选股脚本（内部已合并涨停池、实时行情与70日K线缓存，并自动落盘 `screener_cache_YYYYMMDD.json` 供任务二复用），并追加运行主线高辨识度候选池脚本：
+执行优化后的选股脚本（内部已合并涨停池、实时行情与70日K线缓存，并自动落盘 `screener_cache_YYYYMMDD.json` 供任务二复用），并追加运行主线高辨识度候选池 & 核心锚点脚本：
 ```bash
 python3 stock_images/daily_stock_screener.py
 python3 stock_images/mainline_pool_screener.py
 ```
-- 自动生成并推送企业微信（共 6 张图）：
+- 自动生成并推送企业微信（共 7 张图）：
   - 原版 5 张：`连板_YYYYMMDD.png`、`回调_YYYYMMDD.png`、`断板_YYYYMMDD.png`、`N字反包_YYYYMMDD.png`、`风格赚钱效应_YYYYMMDD.png`
   - 新增第 6 张：`主线辨识度候选池_YYYYMMDD.png`（★主线未退潮 + 前排高辨识度 + 断板承接/10日线低吸/企稳二波三大模式）
+  - 新增第 7 张：`主线核心锚点_YYYYMMDD.png`（最强 3 大主线 × 每主线 5 只绝对主板核心锚点：连板高度龙 / 刚断板高标 / 当日涨停先锋 / 容量趋势中军，用于盘中盯盘判断主线强弱）
 
 ---
 
