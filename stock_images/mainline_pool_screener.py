@@ -413,10 +413,59 @@ def run_mainline_pool(date_str):
             "stocks": selected,
         })
 
+    # 4. 模式B：周期择时 + Top3主线高流动性容量核心(12~65亿)首分歧/冰点卡位（并自动标注与v2交叉）
+    prev_zt_cnt = len(hist[-2][1]) if len(hist) >= 2 else 50
+    zt_cnt_today = len(zt_today)
+    if zt_cnt_today < 38 and prev_zt_cnt < 45:
+        mode_b_signal = "退潮深化·建议空仓"
+    elif zt_cnt_today >= 80:
+        mode_b_signal = "高潮防分歧·不追首板"
+    elif zt_cnt_today <= 35:
+        mode_b_signal = "冰点试错·仅看逆势卡位"
+    else:
+        mode_b_signal = "可出手·聚焦Top2~3"
+
+    v2_pick_codes = {p["code"] for p in picks}
+    mode_b_cands = []
+    for g in top3_anchors:
+        for s in g["stocks"]:
+            if not (12.0 <= s["amt_yi"] <= 65.0):
+                continue
+            # 高潮日(涨停>=80)不追当日首板，只做分歧承接/中军低吸
+            allowed_roles = ("刚断板高标", "容量趋势中军") if zt_cnt_today >= 80 else ("刚断板高标", "容量趋势中军", "当日涨停先锋")
+            if s["role"] not in allowed_roles or s["chg_t"] < -4.0:
+                continue
+            # 简易异动提示（近10/30日涨幅逼近红线时提示）
+            m = kline_metrics.get(s["code"])
+            yd_tip = ""
+            if m and len(m["closes"]) >= 11:
+                c_now = m["closes"][-1]
+                r10 = (c_now / min(m["closes"][-11:-1]) - 1) * 100
+                r30 = (c_now / min(m["closes"][max(0, len(m["closes"])-31):-1]) - 1) * 100 if len(m["closes"]) >= 20 else 0
+                if r10 >= 70 or r30 >= 155:
+                    yd_tip = "⚠近异动红线"
+            is_cross = s["code"] in v2_pick_codes
+            mode_b_cands.append({
+                "code": s["code"],
+                "name": s["name"],
+                "theme": g["hybk"],
+                "role": s["role"],
+                "amt_yi": s["amt_yi"],
+                "chg_t": s["chg_t"],
+                "cross": "★双模式交叉" if is_cross else "模式B独选",
+                "note": f"额{s['amt_yi']:.0f}亿 {s['chg_t']:+.1f}% {yd_tip}".strip(),
+                "score": s["score"] + s["amt_yi"] * 0.5 + (30 if is_cross else 0),
+            })
+    mode_b_cands.sort(key=lambda x: -x["score"])
+    mode_b_picks = mode_b_cands[:4]
+
     print(f"[主线候选池] {actual_date} | 涨停:{len(zt_today)}只 | ★主线:{'/'.join(sorted(main_alive))} | 精选:{len(picks)}只")
     print("[Top3主线锚点] " + " | ".join(
         f"{g['hybk']}({len(g['stocks'])}只:" + ",".join(s["name"] for s in g["stocks"]) + ")"
         for g in top3_anchors
+    ))
+    print(f"[模式B容量核心] {mode_b_signal} | " + (
+        ",".join(f"{x['name']}({x['cross']})" for x in mode_b_picks) if mode_b_picks else "无符合标的"
     ))
     return {
         "date": actual_date,
@@ -424,6 +473,8 @@ def run_mainline_pool(date_str):
         "main_alive": sorted(main_alive),
         "picks": picks[:15],
         "top3_anchors": top3_anchors,
+        "mode_b_signal": mode_b_signal,
+        "mode_b_picks": mode_b_picks,
     }
 
 
@@ -556,8 +607,62 @@ def render_top3_anchors_image(res, filename):
     return filename
 
 
+def render_mode_b_image(res, filename):
+    picks = res.get("mode_b_picks", [])
+    sig = res.get("mode_b_signal", "")
+
+    width = 1120
+    title_h = 56
+    th_h = 44
+    row_h = 46
+    pad = 16
+    rows = max(len(picks), 1)
+    height = pad + title_h + th_h + rows * row_h + pad
+
+    img = Image.new("RGB", (width, height), color="#ffffff")
+    draw = ImageDraw.Draw(img)
+    _, _, f_th, f_td, f_sm = _load_fonts()
+    try:
+        f_title = ImageFont.truetype("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 25)
+    except Exception:
+        f_title = f_th
+
+    t_str = f"容量核心首分歧 {res['date']}  [{sig}]"
+    tb = draw.textbbox((0, 0), t_str, font=f_title)
+    draw.text(((width - (tb[2] - tb[0])) // 2, pad + 10), t_str, fill="#111111", font=f_title)
+
+    cols = [24, 155, 275, 470, 635, 815]
+    headers = ["股票名称", "代码", "题材", "锚点定位", "模式交叉", "量价与异动提示"]
+
+    y_th = pad + title_h
+    draw.rectangle([(12, y_th), (width - 12, y_th + th_h)], fill="#f0f2f5", outline="#d9d9d9")
+    for x, h in zip(cols, headers):
+        draw.text((x, y_th + 10), h, fill="#111111", font=f_th)
+
+    y = y_th + th_h
+    if not picks:
+        draw.rectangle([(12, y), (width - 12, y + row_h)], fill="#ffffff", outline="#e8e8e8")
+        draw.text((24, y + 12), "今日无符合容量核心首分歧条件标的（建议空仓观察）", fill="#666666", font=f_sm)
+    else:
+        for i, s in enumerate(picks):
+            bg = "#fff9e6" if "交叉" in s["cross"] else ("#ffffff" if i % 2 == 0 else "#fafafa")
+            draw.rectangle([(12, y), (width - 12, y + row_h)], fill=bg, outline="#e8e8e8")
+            draw.text((cols[0], y + 11), s["name"][:6], fill="#111111", font=f_td)
+            draw.text((cols[1], y + 11), s["code"], fill="#111111", font=f_td)
+            draw.text((cols[2], y + 12), s["theme"], fill="#333333", font=f_sm)
+            draw.text((cols[3], y + 12), s["role"], fill="#333333", font=f_sm)
+            c_col = "#d93025" if "交叉" in s["cross"] else "#555555"
+            draw.text((cols[4], y + 12), s["cross"], fill=c_col, font=f_sm)
+            draw.text((cols[5], y + 12), s["note"], fill="#444444", font=f_sm)
+            y += row_h
+
+    img.save(filename, "PNG")
+    print(f"已生成: {filename}")
+    return filename
+
+
 def main():
-    parser = argparse.ArgumentParser(description="主线高辨识度候选池 & Top3主线核心锚点（每日复盘第6+7张图）")
+    parser = argparse.ArgumentParser(description="主线高辨识度候选池 & Top3主线核心锚点 & 容量核心首分歧（第6+7+8张图）")
     parser.add_argument("--date", default="", help="指定日期 YYYYMMDD")
     parser.add_argument("--no-push", action="store_true", help="仅生成不推送")
     args = parser.parse_args()
@@ -567,11 +672,13 @@ def main():
 
     out_pool = os.path.join(SCRIPT_DIR, f"主线辨识度候选池_{res['date']}.png")
     out_anchor = os.path.join(SCRIPT_DIR, f"主线核心锚点_{res['date']}.png")
+    out_mode_b = os.path.join(SCRIPT_DIR, f"容量核心首分歧_{res['date']}.png")
     render_mainline_pool_image(res, out_pool)
     render_top3_anchors_image(res, out_anchor)
+    render_mode_b_image(res, out_mode_b)
 
     if not args.no_push:
-        for path in (out_pool, out_anchor):
+        for path in (out_pool, out_anchor, out_mode_b):
             resp = v1.send_image(path)
             print(f"[主线图推送] {os.path.basename(path)} -> {resp}")
 
