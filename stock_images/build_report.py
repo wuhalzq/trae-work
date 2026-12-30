@@ -125,6 +125,16 @@ def get_styles():
             'RedText', fontName=CJK_FONT, fontSize=12, leading=18,
             textColor=RED_COLOR, spaceAfter=8, wordWrap='CJK'
         ),
+        'highlight': ParagraphStyle(
+            'Highlight', fontName=CJK_FONT, fontSize=10.5, leading=16,
+            textColor=HexColor('#1a365d'), backColor=HexColor('#ebf8ff'),
+            borderPadding=6, spaceBefore=2, spaceAfter=6, wordWrap='CJK'
+        ),
+        'warning': ParagraphStyle(
+            'Warning', fontName=CJK_FONT, fontSize=10.5, leading=16,
+            textColor=HexColor('#9b2c2c'), backColor=HexColor('#fff5f5'),
+            borderPadding=6, spaceBefore=2, spaceAfter=6, wordWrap='CJK'
+        ),
     }
 
 # ============== 文本标准化 ==============
@@ -353,8 +363,154 @@ def build_events_calendar_rows(events, base):
     return rows
 
 # ============== PDF生成 ==============
+def generate_compact_pdf(data, output_path, report_date_str=None):
+    """生成极简5模块实战版PDF（2~3页，聚焦大盘周期/主线与异动/盘后催化/双模式复盘反思/明日计划）"""
+    styles = get_styles()
+    doc = SimpleDocTemplate(
+        output_path,
+        pagesize=A4,
+        leftMargin=0.55*inch,
+        rightMargin=0.55*inch,
+        topMargin=0.5*inch,
+        bottomMargin=0.5*inch,
+    )
+    story = []
+    content_width = A4[0] - 1.1*inch
+
+    # 紧凑顶部抬头（不单独占封面页，第一屏直奔主题）
+    story.append(Paragraph(normalize_text("A股短线复盘（极简实战版）"), styles['title']))
+    current_time = datetime.now().strftime('%Y-%m-%d %H:%M')
+    story.append(Paragraph(normalize_text(f"{data.get('date', '')}  |  生成: {current_time}"), styles['small']))
+    for _ in add_divider(content_width, height=1.5, color=HexColor('#2c5282'), space_before=4, space_after=8):
+        story.append(_)
+
+    # ========== 一、大盘、资金与本周情绪周期 ==========
+    story.append(Paragraph(normalize_text("一、大盘、资金与本周情绪周期"), styles['h1']))
+    index_data = data.get('index', [])
+    if index_data:
+        idx_header = [["指数/宽度", "收盘/数值", "涨跌幅/变化", "关键特征"]]
+        t = create_table(idx_header + strip_header_row(index_data, idx_header[0]),
+                         col_widths=[1.4*inch, 1.3*inch, 1.2*inch, 2.8*inch])
+        if t:
+            story.append(t)
+            story.append(Spacer(1, 0.08*inch))
+
+    market_summary = data.get('market_summary', '')
+    if market_summary:
+        story.append(Paragraph(normalize_text(market_summary), styles['body']))
+
+    cycle_current = data.get('cycle_current', '')
+    if cycle_current:
+        story.append(Paragraph(normalize_text(f"<b>当前情绪周期：</b>{cycle_current}"), styles['highlight']))
+
+    cycle_week = data.get('cycle_week', [])
+    if cycle_week:
+        cw_header = [["日期", "涨停", "跌停", "高度", "封板率", "晋级率", "阶段判定", "核心事件"]]
+        cw_t = create_table_ex(
+            cw_header + strip_header_row(cycle_week, cw_header[0]),
+            col_widths=[0.85*inch, 0.55*inch, 0.55*inch, 0.85*inch, 0.55*inch, 0.6*inch, 0.9*inch, 1.85*inch],
+            header_color='#2b6cb0',
+            small_font=True
+        )
+        if cw_t:
+            story.append(cw_t)
+            story.append(Spacer(1, 0.1*inch))
+
+    # ========== 二、主线生命周期、连板与严重异动预警 ==========
+    story.append(Paragraph(normalize_text("二、主线生命周期、连板与严重异动预警"), styles['h1']))
+    theme_lc = data.get('theme_lifecycle', [])
+    if theme_lc:
+        lc_header = [["主线概念", "当前阶段", "今日核心表现", "人气锚点", "明日看点"]]
+        norm_rows = []
+        for row in strip_header_row(theme_lc, lc_header[0]):
+            if len(row) == 5:
+                norm_rows.append(row)
+            elif len(row) >= 7:
+                norm_rows.append([row[0], row[2], row[4], row[5], row[6]])
+        if norm_rows:
+            lc_t = create_table_ex(
+                lc_header + norm_rows,
+                col_widths=[1.1*inch, 0.95*inch, 1.75*inch, 1.25*inch, 1.65*inch],
+                header_color='#2c5282',
+                small_font=True
+            )
+            if lc_t:
+                story.append(lc_t)
+                story.append(Spacer(1, 0.08*inch))
+
+    ladder_brief = data.get('ladder_brief', '')
+    if ladder_brief:
+        story.append(Paragraph(normalize_text(f"<b>连板梯队与退潮警示：</b>{ladder_brief}"), styles['body']))
+
+    deviation_alert = data.get('deviation_alert', '')
+    if deviation_alert:
+        story.append(Paragraph(normalize_text(f"<b>严重异动预警（10日100% / 30日200%）：</b>{deviation_alert}"), styles['warning']))
+
+    # ========== 三、盘后硬催化与近5日日历 ==========
+    story.append(Paragraph(normalize_text("三、盘后硬催化与近5日日历"), styles['h1']))
+    good_news = data.get('good_news', '')
+    if good_news:
+        story.append(Paragraph(normalize_text(f"<b>硬利好/催化：</b>{good_news}"), styles['body']))
+    bad_news = data.get('bad_news', '')
+    if bad_news:
+        story.append(Paragraph(normalize_text(f"<b>硬利空/排雷：</b>{bad_news}"), styles['body']))
+
+    cal_rows = data.get('calendar', [])
+    if cal_rows:
+        cal_header = [["日期", "时间", "重要事件", "影响方向"]]
+        cal_t = create_table_ex(
+            cal_header + strip_header_row(cal_rows, cal_header[0])[:5],
+            col_widths=[1.05*inch, 0.85*inch, 2.55*inch, 2.25*inch],
+            header_color='#4a5568',
+            small_font=True
+        )
+        if cal_t:
+            story.append(cal_t)
+            story.append(Spacer(1, 0.1*inch))
+
+    # ========== 四、双模式实战复盘反思（v2候选池 vs 模式B容量核心） ==========
+    story.append(Paragraph(normalize_text("四、双模式实战复盘反思（v2候选池 vs 模式B容量核心）"), styles['h1']))
+    dual_rows = data.get('dual_mode_table', [])
+    if dual_rows:
+        dm_header = [["选股→兑现日", "大盘/情绪背景", "v2候选池表现", "模式B表现", "★双模式交叉"]]
+        dm_t = create_table_ex(
+            dm_header + strip_header_row(dual_rows, dm_header[0]),
+            col_widths=[1.0*inch, 1.35*inch, 1.5*inch, 1.5*inch, 1.35*inch],
+            header_color='#2c7a7b',
+            small_font=True
+        )
+        if dm_t:
+            story.append(dm_t)
+            story.append(Spacer(1, 0.08*inch))
+
+    dual_ref = data.get('dual_mode_reflection', '')
+    if dual_ref:
+        for line in (dual_ref.split('\n') if isinstance(dual_ref, str) else dual_ref):
+            if str(line).strip():
+                story.append(Paragraph(normalize_text(str(line).strip()), styles['body']))
+
+    # ========== 五、明日交易计划与仓位纪律 ==========
+    story.append(Paragraph(normalize_text("五、明日交易计划与仓位纪律"), styles['h1']))
+    plan_items = data.get('tomorrow_plan', [])
+    if isinstance(plan_items, str):
+        plan_items = [x for x in plan_items.split('\n') if x.strip()]
+    for line in plan_items:
+        story.append(Paragraph(normalize_text(str(line).strip()), styles['highlight']))
+
+    strategy = data.get('strategy', '')
+    if strategy:
+        story.append(Paragraph(normalize_text(strategy), styles['body']))
+
+    doc.build(story)
+    print(f"PDF已生成(极简5模块版): {output_path}")
+    return output_path
+
+
 def generate_pdf(data, output_path, report_date_str=None):
-    """生成PDF报告（增强版：含情绪周期+龙头板块+两模式操作建议）"""
+    """生成PDF报告（支持 compact=True 极简5模块版，向下兼容原版与周末版）"""
+    if data.get('compact'):
+        return generate_compact_pdf(data, output_path, report_date_str=report_date_str)
+
     styles = get_styles()
 
     doc = SimpleDocTemplate(
