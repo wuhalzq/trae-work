@@ -23,42 +23,7 @@ if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import daily_stock_screener as v1
-
-
-# 实战题材聚类映射：将东财拆分过细的同源二级行业聚合成短线盯盘主线（未列出的保留原行业名）
-THEME_CLUSTER_MAP = {
-    "软件开发": "信创/网安/软件",
-    "IT服务Ⅱ": "信创/网安/软件",
-    "计算机设": "信创/网安/软件",
-    "计算机设备": "信创/网安/软件",
-    "互联网服": "信创/网安/软件",
-    "通用设备": "机器人/工业母机",
-    "专用设备": "机器人/工业母机",
-    "自动化设": "机器人/工业母机",
-    "电机": "机器人/工业母机",
-    "通信设备": "通信/量子/光通信",
-    "通信服务": "通信/量子/光通信",
-    "电池": "锂电/新能源",
-    "能源金属": "锂电/新能源",
-    "光伏设备": "锂电/新能源",
-    "电网设备": "锂电/新能源",
-    "风电设备": "锂电/新能源",
-    "半导体": "半导体/AI硬件",
-    "消费电子": "半导体/AI硬件",
-    "元件": "半导体/AI硬件",
-    "光学光电": "半导体/AI硬件",
-    "电子化学": "半导体/AI硬件",
-    "汽车零部": "汽车/机器人汽零",
-    "汽车整车": "汽车/机器人汽零",
-    "小金属": "有色/稀土",
-    "贵金属": "有色/稀土",
-    "工业金属": "有色/稀土",
-}
-
-
-def map_theme_cluster(hybk):
-    hy = (hybk or "").strip()
-    return THEME_CLUSTER_MAP.get(hy, hy)
+import concept_helper as ch
 
 
 def calc_ma(closes, n):
@@ -104,68 +69,97 @@ def run_mainline_pool(date_str):
     idx = len(hist) - 1
     zt_today_codes = {s["code"] for s in zt_today}
 
-    # 1. 近5日多日强势主线 + 当日仍有涨停活口（未退潮）
-    sec_days = defaultdict(set)
-    sec_cnt = Counter()
-    cluster_days = defaultdict(set)
-    cluster_cnt = Counter()
+    # 0. 收集近15日所有非ST涨停股代码，并发预取真实概念（带7天本地缓存）
+    all_hist_codes = set()
+    for _, zlist in hist:
+        for s in zlist:
+            if not v1.filter_st(s.get("name", "")):
+                all_hist_codes.add(s["code"])
+    concept_map = ch.prefetch_concepts(sorted(all_hist_codes))
+
+    def get_cs(code, fallback_hy=""):
+        cs = concept_map.get(code)
+        if cs:
+            return cs
+        return [fallback_hy] if fallback_hy else []
+
+    # 1. 近5日真实概念热度统计 + 当日仍有涨停活口（未退潮主线概念）
+    c_days = defaultdict(set)
+    c_cnt_5d = Counter()
     for ds_i, zlist in hist[max(0, idx - 4) : idx + 1]:
         day_c = Counter()
-        day_cl = Counter()
         for s in zlist:
-            hy = (s.get("hybk") or "").strip()
-            if hy and not v1.filter_st(s.get("name", "")):
-                day_c[hy] += 1
-                sec_cnt[hy] += 1
-                cl = map_theme_cluster(hy)
-                day_cl[cl] += 1
-                cluster_cnt[cl] += 1
-        for hy, _ in day_c.most_common(6):
-            sec_days[hy].add(ds_i)
-        for cl, _ in day_cl.most_common(5):
-            cluster_days[cl].add(ds_i)
+            if v1.filter_st(s.get("name", "")):
+                continue
+            for c in get_cs(s["code"], (s.get("hybk") or "").strip()):
+                day_c[c] += 1
+                c_cnt_5d[c] += 1
+        for c, _ in day_c.most_common(10):
+            c_days[c].add(ds_i)
 
-    today_sec = Counter((s.get("hybk") or "").strip() for s in zt_today if not v1.filter_st(s.get("name", "")))
-    today_cluster = Counter(map_theme_cluster(s.get("hybk")) for s in zt_today if not v1.filter_st(s.get("name", "")))
-    # 方案D：近5日>=2天进前6 或 累计>=4只涨停，且当日仍有涨停活口（纳入新主线/次主线）
-    main_alive = {
-        hy for hy, dset in sec_days.items()
-        if (len(dset) >= 2 or sec_cnt[hy] >= 4) and today_sec[hy] >= 1
-    }
-
-    # 1.5 按实战聚类主线计算综合强度，评选最强 3 大主线
+    today_c_cnt = Counter()
+    today_c_codes = defaultdict(set)
     today_max_lbc = defaultdict(int)
     zt_today_map = {}
     for s in zt_today:
         code, name = s["code"], s["name"]
         if v1.filter_st(name):
             continue
-        cl = map_theme_cluster(s.get("hybk"))
         lbc = int(s.get("lbc", 1) or 1)
-        if cl:
-            today_max_lbc[cl] = max(today_max_lbc[cl], lbc)
         zt_today_map[code] = s
+        for c in get_cs(code, (s.get("hybk") or "").strip()):
+            today_c_cnt[c] += 1
+            today_c_codes[c].add(code)
+            today_max_lbc[c] = max(today_max_lbc[c], lbc)
 
-    sector_scores = []
-    for cl, t_cnt in today_cluster.items():
-        if not cl or t_cnt < 1:
+    # 未退潮主线概念：近5日>=2天进前10 或 累计>=5只，且当日仍有>=2只涨停活口
+    main_alive = {
+        c for c, dset in c_days.items()
+        if (len(dset) >= 2 or c_cnt_5d[c] >= 5) and today_c_cnt[c] >= 2
+    }
+    if not main_alive:
+        main_alive = {c for c, cnt in today_c_cnt.most_common(6) if cnt >= 1}
+
+    # 1.5 计算真实概念综合强度，并按当日涨停股重合度去重，评选最强 3 大独立主线概念
+    concept_scores = []
+    concept_hot_map = {}
+    for c, t_cnt in today_c_cnt.items():
+        if not c or t_cnt < 1:
             continue
-        score = t_cnt * 16 + cluster_cnt[cl] * 5 + len(cluster_days[cl]) * 12 + today_max_lbc[cl] * 22
-        if len(cluster_days[cl]) >= 2 or cluster_cnt[cl] >= 5:
-            score += 20
-        sector_scores.append({
-            "hybk": cl,
+        score = t_cnt * 14 + c_cnt_5d[c] * 4 + len(c_days[c]) * 12 + today_max_lbc[c] * 22
+        if c in main_alive:
+            score += 25
+        concept_hot_map[c] = score
+        concept_scores.append({
+            "hybk": c,
             "today_cnt": t_cnt,
-            "cnt_5d": cluster_cnt[cl],
-            "days_5d": len(cluster_days[cl]),
-            "today_max_lbc": today_max_lbc[cl],
+            "cnt_5d": c_cnt_5d[c],
+            "days_5d": len(c_days[c]),
+            "today_max_lbc": today_max_lbc[c],
             "score": score,
         })
-    sector_scores.sort(key=lambda x: (-x["score"], -x["today_cnt"], -x["cnt_5d"]))
-    top3_sectors = sector_scores[:3]
-    top3_hy_set = {s["hybk"] for s in top3_sectors}
+    concept_scores.sort(key=lambda x: (-x["score"], -x["today_cnt"], -x["cnt_5d"]))
 
-    # 2. 近15日主板涨停辨识度池
+    # 重合度去重：若新概念当日涨停股与已选主线重合 >= 60%，视为同源马甲跳过，确保 Top 3 代表 3 条独立主线
+    top3_sectors = []
+    chosen_sets = []
+    for sec in concept_scores:
+        if len(top3_sectors) >= 3:
+            break
+        cur_set = today_c_codes[sec["hybk"]]
+        is_dup = False
+        for prev_set in chosen_sets:
+            if cur_set and prev_set:
+                overlap = len(cur_set & prev_set) / min(len(cur_set), len(prev_set))
+                if overlap >= 0.60:
+                    is_dup = True
+                    break
+        if not is_dup:
+            top3_sectors.append(sec)
+            chosen_sets.append(cur_set)
+    top3_c_set = {s["hybk"] for s in top3_sectors}
+
+    # 2. 近15日主板涨停辨识度池（每只股票挂载真实概念列表 + 最热主跟随概念）
     pool = {}
     for h_i, (_, zlist) in enumerate(hist):
         for s in zlist:
@@ -174,28 +168,33 @@ def run_mainline_pool(date_str):
                 continue
             lbc = int(s.get("lbc", 1) or 1)
             hy = (s.get("hybk") or "").strip()
-            cl = map_theme_cluster(hy)
+            cs = get_cs(code, hy)
+            primary_c = ch.pick_primary_concept(cs, concept_hot_map, fallback_hybk=hy)
             if code not in pool:
-                pool[code] = {"name": name, "max_lbc": lbc, "zt_cnt": 1, "hybk": hy, "cluster": cl, "last_idx": h_i}
+                pool[code] = {
+                    "name": name,
+                    "max_lbc": lbc,
+                    "zt_cnt": 1,
+                    "hybk": primary_c,
+                    "concepts": set(cs),
+                    "last_idx": h_i,
+                }
             else:
                 e = pool[code]
                 e["max_lbc"] = max(e["max_lbc"], lbc)
                 e["zt_cnt"] += 1
-                if not e["hybk"] and hy:
-                    e["hybk"] = hy
-                    e["cluster"] = cl
                 e["last_idx"] = max(e["last_idx"], h_i)
 
     candidates = [
         c for c, info in pool.items()
         if c not in zt_today_codes
-        and info["hybk"] in main_alive
+        and bool(info["concepts"] & main_alive)
         and (info["max_lbc"] >= 2 or info["zt_cnt"] >= 2)
     ]
-    # 同时收集 Top 3 主线内所有近15日主板涨停股（用于构建核心锚点表），统一批量预取 K 线
+    # 同时收集所有未退潮主线概念内的近15日主板涨停股（供 Top3 锚点表 + 模式B 全主线容量核心共用）
     anchor_codes = [
         c for c, info in pool.items()
-        if info["cluster"] in top3_hy_set
+        if bool(info["concepts"] & (top3_c_set | main_alive))
     ]
     all_kline_codes = sorted(set(candidates) | set(anchor_codes))
     v1.prefetch_stock_klines(all_kline_codes, days=70)
@@ -303,100 +302,102 @@ def run_mainline_pool(date_str):
 
     picks.sort(key=lambda x: -x["score"])
 
-    # 3. 为最强 3 大主线构建“核心锚点表”（每主线精选 4~5 只绝对主板核心）
+    def _build_anchor_item(code, info, theme_name):
+        m = kline_metrics.get(code)
+        if not m:
+            return None
+        amt_yi = m["amt_yi"]
+        chg_t = m["chg_t"]
+        ma5 = m["ma5"]
+        today_close = m["today_k"]["close"]
+        r_rank = renqi_map.get(code, 9999)
+        days_since = idx - info["last_idx"]
+        is_zt_today = code in zt_today_codes
+        today_lbc = int(zt_today_map[code].get("lbc", 1) or 1) if is_zt_today else 0
+        above_ma5 = bool(ma5 and today_close >= ma5 * 0.99)
+
+        if is_zt_today and today_lbc >= 2:
+            role = "连板高度龙"
+            status = f"{today_lbc}连板 ({chg_t:+.1f}%)"
+            watch = f"空间标杆：看明日{today_lbc + 1}板晋级/防核"
+            role_pri = 100
+        elif is_zt_today:
+            role = "当日涨停先锋"
+            status = f"首板涨停 ({chg_t:+.1f}%)"
+            watch = "板块活口：看明日溢价与1进2"
+            role_pri = 80
+        elif 1 <= days_since <= 2 and (info["max_lbc"] >= 2 or amt_yi >= 10.0 or r_rank <= 80):
+            role = "刚断板高标"
+            tag = "守5日线" if above_ma5 else "破5日线"
+            status = f"断板第{days_since}天 {tag} ({chg_t:+.1f}%)"
+            watch = "情绪锚：承接稳=主线健康，核按钮=预警"
+            role_pri = 88 if info["max_lbc"] >= 2 else 72
+        elif amt_yi >= 12.0 or (r_rank <= 50 and amt_yi >= 6.0):
+            role = "容量趋势中军"
+            tag = "5日线上" if above_ma5 else "回踩均线"
+            status = f"{tag} 额{amt_yi:.1f}亿 ({chg_t:+.1f}%)"
+            watch = "大资金锚：不破趋势则主线未完"
+            role_pri = 76
+        else:
+            role = "人气辨识度"
+            tag = "5日线上" if above_ma5 else "震荡整理"
+            status = f"近15日{info['zt_cnt']}板 {tag} ({chg_t:+.1f}%)"
+            watch = "老龙风向：观察资金回流/反包意愿"
+            role_pri = 50
+
+        anchor_score = (
+            role_pri
+            + today_lbc * 35
+            + info["max_lbc"] * 18
+            + info["zt_cnt"] * 12
+            + min(amt_yi, 50.0) * 1.4
+            + (max(0, 120 - r_rank) * 0.35 if r_rank <= 120 else 0)
+            - days_since * 2.5
+        )
+        return {
+            "code": code,
+            "name": info["name"],
+            "hybk": theme_name,
+            "role": role,
+            "status": status,
+            "watch": watch,
+            "max_lbc": info["max_lbc"],
+            "zt_cnt": info["zt_cnt"],
+            "today_lbc": today_lbc,
+            "is_zt_today": is_zt_today,
+            "amt_yi": amt_yi,
+            "renqi_rank": r_rank,
+            "chg_t": chg_t,
+            "above_ma5": above_ma5,
+            "score": anchor_score,
+        }
+
+    # 3. 为最强 3 大主线概念构建“核心锚点表”（每主线精选 5 只绝对主板核心，跨主线去重）
     top3_anchors = []
+    global_used = set()
     for sec in top3_sectors:
-        hy = sec["hybk"]
+        c_name = sec["hybk"]
         sec_items = []
         for code, info in pool.items():
-            if info["cluster"] != hy:
+            if c_name not in info["concepts"] or code in global_used:
                 continue
-            m = kline_metrics.get(code)
-            if not m:
-                continue
-            amt_yi = m["amt_yi"]
-            chg_t = m["chg_t"]
-            ma5 = m["ma5"]
-            today_close = m["today_k"]["close"]
-            r_rank = renqi_map.get(code, 9999)
-            days_since = idx - info["last_idx"]
-            is_zt_today = code in zt_today_codes
-            today_lbc = int(zt_today_map[code].get("lbc", 1) or 1) if is_zt_today else 0
-            above_ma5 = bool(ma5 and today_close >= ma5 * 0.99)
+            item = _build_anchor_item(code, info, c_name)
+            if item:
+                sec_items.append(item)
 
-            # 判定锚点角色与盯盘意义
-            if is_zt_today and today_lbc >= 2:
-                role = "连板高度龙"
-                status = f"{today_lbc}连板 ({chg_t:+.1f}%)"
-                watch = f"空间标杆：看明日{today_lbc + 1}板晋级/防核"
-                role_pri = 100
-            elif is_zt_today:
-                role = "当日涨停先锋"
-                status = f"首板涨停 ({chg_t:+.1f}%)"
-                watch = "板块活口：看明日溢价与1进2"
-                role_pri = 80
-            elif 1 <= days_since <= 2 and (info["max_lbc"] >= 2 or amt_yi >= 10.0 or r_rank <= 80):
-                role = "刚断板高标"
-                tag = "守5日线" if above_ma5 else "破5日线"
-                status = f"断板第{days_since}天 {tag} ({chg_t:+.1f}%)"
-                watch = "情绪锚：承接稳=主线健康，核按钮=预警"
-                role_pri = 88 if info["max_lbc"] >= 2 else 72
-            elif amt_yi >= 12.0 or (r_rank <= 50 and amt_yi >= 6.0):
-                role = "容量趋势中军"
-                tag = "5日线上" if above_ma5 else "回踩均线"
-                status = f"{tag} 额{amt_yi:.1f}亿 ({chg_t:+.1f}%)"
-                watch = "大资金锚：不破趋势则主线未完"
-                role_pri = 76
-            else:
-                role = "人气辨识度"
-                tag = "5日线上" if above_ma5 else "震荡整理"
-                status = f"近15日{info['zt_cnt']}板 {tag} ({chg_t:+.1f}%)"
-                watch = "老龙风向：观察资金回流/反包意愿"
-                role_pri = 50
-
-            anchor_score = (
-                role_pri
-                + today_lbc * 35
-                + info["max_lbc"] * 18
-                + info["zt_cnt"] * 12
-                + min(amt_yi, 50.0) * 1.4
-                + (max(0, 120 - r_rank) * 0.35 if r_rank <= 120 else 0)
-                - days_since * 2.5
-            )
-            sec_items.append({
-                "code": code,
-                "name": info["name"],
-                "hybk": hy,
-                "role": role,
-                "status": status,
-                "watch": watch,
-                "max_lbc": info["max_lbc"],
-                "zt_cnt": info["zt_cnt"],
-                "today_lbc": today_lbc,
-                "is_zt_today": is_zt_today,
-                "amt_yi": amt_yi,
-                "renqi_rank": r_rank,
-                "chg_t": chg_t,
-                "score": anchor_score,
-            })
-
-        # 结构化精选 5 只：优先保留连板高度龙 + 最多2只当日首板 + 断板高标/容量中军/人气老龙，避免清一色首板
         sec_items.sort(key=lambda x: -x["score"])
         selected = []
         used = set()
-        # 1) 所有连板高度龙（最多2只）
         for it in sec_items:
             if it["role"] == "连板高度龙" and len(selected) < 2:
                 selected.append(it)
                 used.add(it["code"])
-        # 2) 最强断板高标或容量中军各优先占席（最多2只），保证能看到非涨停核心锚点
         for target_role in ("刚断板高标", "容量趋势中军"):
             for it in sec_items:
                 if it["code"] not in used and it["role"] == target_role:
                     selected.append(it)
                     used.add(it["code"])
                     break
-        # 3) 其余按综合分补足至 5 只
         for it in sec_items:
             if len(selected) >= 5:
                 break
@@ -404,16 +405,16 @@ def run_mainline_pool(date_str):
                 selected.append(it)
                 used.add(it["code"])
 
-        # 组内按“连板高度龙 > 刚断板高标 > 当日涨停先锋 > 容量趋势中军 > 人气辨识度”排序展示
         role_order = {"连板高度龙": 0, "刚断板高标": 1, "当日涨停先锋": 2, "容量趋势中军": 3, "人气辨识度": 4}
         selected.sort(key=lambda x: (role_order.get(x["role"], 9), -x["score"]))
+        global_used.update(used)
 
         top3_anchors.append({
             **sec,
             "stocks": selected,
         })
 
-    # 4. 模式B：周期择时 + Top3主线高流动性容量核心(12~65亿)首分歧/冰点卡位（并自动标注与v2交叉）
+    # 4. 模式B：周期择时 + 全未退潮主线概念高流动性容量核心(12~65亿)首分歧/冰点卡位（不再受Top3截断）
     prev_zt_cnt = len(hist[-2][1]) if len(hist) >= 2 else 50
     zt_cnt_today = len(zt_today)
     if zt_cnt_today < 38 and prev_zt_cnt < 45:
@@ -423,54 +424,55 @@ def run_mainline_pool(date_str):
     elif zt_cnt_today <= 35:
         mode_b_signal = "冰点试错·仅看逆势卡位"
     else:
-        mode_b_signal = "可出手·聚焦Top2~3"
+        mode_b_signal = "可出手·聚焦Top2~4"
 
     v2_pick_codes = {p["code"] for p in picks}
+    allowed_roles = ("刚断板高标", "容量趋势中军") if zt_cnt_today >= 80 else ("刚断板高标", "容量趋势中军", "当日涨停先锋")
     mode_b_cands = []
-    for g in top3_anchors:
-        for s in g["stocks"]:
-            if not (12.0 <= s["amt_yi"] <= 65.0):
-                continue
-            # 高潮日(涨停>=80)不追当日首板，只做分歧承接/中军低吸
-            allowed_roles = ("刚断板高标", "容量趋势中军") if zt_cnt_today >= 80 else ("刚断板高标", "容量趋势中军", "当日涨停先锋")
-            if s["role"] not in allowed_roles or s["chg_t"] < -4.0:
-                continue
-            # 简易异动提示（近10/30日涨幅逼近红线时提示）
-            m = kline_metrics.get(s["code"])
-            yd_tip = ""
-            if m and len(m["closes"]) >= 11:
-                c_now = m["closes"][-1]
-                r10 = (c_now / min(m["closes"][-11:-1]) - 1) * 100
-                r30 = (c_now / min(m["closes"][max(0, len(m["closes"])-31):-1]) - 1) * 100 if len(m["closes"]) >= 20 else 0
-                if r10 >= 70 or r30 >= 155:
-                    yd_tip = "⚠近异动红线"
-            is_cross = s["code"] in v2_pick_codes
-            mode_b_cands.append({
-                "code": s["code"],
-                "name": s["name"],
-                "theme": g["hybk"],
-                "role": s["role"],
-                "amt_yi": s["amt_yi"],
-                "chg_t": s["chg_t"],
-                "cross": "★双模式交叉" if is_cross else "模式B独选",
-                "note": f"额{s['amt_yi']:.0f}亿 {s['chg_t']:+.1f}% {yd_tip}".strip(),
-                "score": s["score"] + s["amt_yi"] * 0.5 + (30 if is_cross else 0),
-            })
+    for code, info in pool.items():
+        if not (info["concepts"] & main_alive):
+            continue
+        s = _build_anchor_item(code, info, info["hybk"])
+        if not s or not (12.0 <= s["amt_yi"] <= 65.0):
+            continue
+        if s["role"] not in allowed_roles or s["chg_t"] < -4.0 or not s["above_ma5"]:
+            continue
+        m = kline_metrics.get(code)
+        yd_tip = ""
+        if m and len(m["closes"]) >= 11:
+            c_now = m["closes"][-1]
+            r10 = (c_now / min(m["closes"][-11:-1]) - 1) * 100
+            r30 = (c_now / min(m["closes"][max(0, len(m["closes"]) - 31):-1]) - 1) * 100 if len(m["closes"]) >= 20 else 0
+            if r10 >= 70 or r30 >= 155:
+                yd_tip = "⚠近异动红线"
+        is_cross = code in v2_pick_codes
+        mode_b_cands.append({
+            "code": code,
+            "name": s["name"],
+            "theme": info["hybk"],
+            "role": s["role"],
+            "amt_yi": s["amt_yi"],
+            "chg_t": s["chg_t"],
+            "cross": "★双模式交叉" if is_cross else "模式B独选",
+            "note": f"额{s['amt_yi']:.0f}亿 {s['chg_t']:+.1f}% {yd_tip}".strip(),
+            "score": s["score"] + s["amt_yi"] * 0.5 + (30 if is_cross else 0),
+        })
     mode_b_cands.sort(key=lambda x: -x["score"])
-    mode_b_picks = mode_b_cands[:4]
+    mode_b_picks = mode_b_cands[:5]
 
-    print(f"[主线候选池] {actual_date} | 涨停:{len(zt_today)}只 | ★主线:{'/'.join(sorted(main_alive))} | 精选:{len(picks)}只")
+    top_alive_names = [s["hybk"] for s in concept_scores if s["hybk"] in main_alive][:6]
+    print(f"[主线候选池] {actual_date} | 涨停:{len(zt_today)}只 | ★主线概念:{'/'.join(top_alive_names)} | 精选:{len(picks)}只")
     print("[Top3主线锚点] " + " | ".join(
         f"{g['hybk']}({len(g['stocks'])}只:" + ",".join(s["name"] for s in g["stocks"]) + ")"
         for g in top3_anchors
     ))
     print(f"[模式B容量核心] {mode_b_signal} | " + (
-        ",".join(f"{x['name']}({x['cross']})" for x in mode_b_picks) if mode_b_picks else "无符合标的"
+        ",".join(f"{x['name']}[{x['theme']}]({x['cross']})" for x in mode_b_picks) if mode_b_picks else "无符合标的"
     ))
     return {
         "date": actual_date,
         "zt_count": len(zt_today),
-        "main_alive": sorted(main_alive),
+        "main_alive": top_alive_names,
         "picks": picks[:15],
         "top3_anchors": top3_anchors,
         "mode_b_signal": mode_b_signal,
