@@ -175,6 +175,7 @@ def run_mainline_pool(date_str):
                     "name": name,
                     "max_lbc": lbc,
                     "zt_cnt": 1,
+                    "zt_cnt_10d": 1 if h_i >= idx - 9 else 0,
                     "hybk": primary_c,
                     "concepts": set(cs),
                     "last_idx": h_i,
@@ -183,6 +184,8 @@ def run_mainline_pool(date_str):
                 e = pool[code]
                 e["max_lbc"] = max(e["max_lbc"], lbc)
                 e["zt_cnt"] += 1
+                if h_i >= idx - 9:
+                    e["zt_cnt_10d"] += 1
                 e["last_idx"] = max(e["last_idx"], h_i)
 
     candidates = [
@@ -321,6 +324,11 @@ def run_mainline_pool(date_str):
             status = f"{today_lbc}连板 ({chg_t:+.1f}%)"
             watch = f"空间标杆：看明日{today_lbc + 1}板晋级/防核"
             role_pri = 100
+        elif is_zt_today and info.get("zt_cnt_10d", 0) >= 3:
+            role = "反包高标龙"
+            status = f"10日{info['zt_cnt_10d']}板反包 ({chg_t:+.1f}%)"
+            watch = "反包标杆：分歧转强活口，看明日溢价"
+            role_pri = 96
         elif is_zt_today:
             role = "当日涨停先锋"
             status = f"首板涨停 ({chg_t:+.1f}%)"
@@ -372,7 +380,7 @@ def run_mainline_pool(date_str):
             "score": anchor_score,
         }
 
-    # 3. 为最强 3 大主线概念构建“核心锚点表”（每主线精选 5 只绝对主板核心，跨主线去重）
+    # 3. 为最强 3 大主线概念构建“核心锚点表”（每主线最多 6 只绝对主板核心，跨主线去重）
     top3_anchors = []
     global_used = set()
     for sec in top3_sectors:
@@ -389,7 +397,7 @@ def run_mainline_pool(date_str):
         selected = []
         used = set()
         for it in sec_items:
-            if it["role"] == "连板高度龙" and len(selected) < 2:
+            if it["role"] in ("连板高度龙", "反包高标龙") and len(selected) < 3:
                 selected.append(it)
                 used.add(it["code"])
         for target_role in ("刚断板高标", "容量趋势中军"):
@@ -399,13 +407,13 @@ def run_mainline_pool(date_str):
                     used.add(it["code"])
                     break
         for it in sec_items:
-            if len(selected) >= 5:
+            if len(selected) >= 6:
                 break
             if it["code"] not in used:
                 selected.append(it)
                 used.add(it["code"])
 
-        role_order = {"连板高度龙": 0, "刚断板高标": 1, "当日涨停先锋": 2, "容量趋势中军": 3, "人气辨识度": 4}
+        role_order = {"连板高度龙": 0, "反包高标龙": 1, "刚断板高标": 2, "当日涨停先锋": 3, "容量趋势中军": 4, "人气辨识度": 5}
         selected.sort(key=lambda x: (role_order.get(x["role"], 9), -x["score"]))
         global_used.update(used)
 
